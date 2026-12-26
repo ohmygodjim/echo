@@ -1,0 +1,27 @@
+# Installed by bin/install-system. Runs as long as the engine does, and puts the
+# engine's nftables lock back if a firewall flush, or anything else, removes or
+# changes it. The engine is bound to it: without this, the engine stops.
+[Unit]
+Description=Keeps the lock of Echo's torrent engine loaded
+StopWhenUnneeded=yes
+StartLimitIntervalSec=0
+
+[Service]
+# Ready, and the folder made, once the watcher runs: the engine starts after.
+Type=exec
+# Written by root alone: which tunnel the engine was locked to, and for Echo to
+# read why it was stopped. Kept across the watcher's
+# restarts, and gone at the next boot.
+RuntimeDirectory=echo-torrent-lock
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/lib/echo-torrent/engine-lock watch echo-torrent-engine.service
+Restart=always
+RestartSec=1
+SyslogIdentifier=echo-torrent-engine-lock
+# The record it works from is only read; the lock's loader writes it.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN

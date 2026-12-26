@@ -1,0 +1,976 @@
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQmlExtensionPlugin>
+#include <QQuickItem>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QRegularExpression>
+#include <QTemporaryDir>
+#include <QtTest>
+
+#include "updater.h"
+
+#include "filepicker.h"
+#include "fixtures.h"
+#include "instance.h"
+#include "theme.h"
+#include "translator.h"
+
+namespace {
+
+int lines(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll().count('\n') : 0;
+}
+
+// The window's item with this objectName. What a Repeater, ListView or Loader
+// makes isn't a QObject child of the window, so findChild never finds it; walk
+// the items instead. Popups aren't items: find those with findChild.
+QQuickItem *item(QQuickItem *from, const QString &name) {
+    for (auto *child : from->childItems()) {
+        if (child->objectName() == name)
+            return child;
+        if (auto *found = item(child, name))
+            return found;
+    }
+    return nullptr;
+}
+
+// A hyprctl that answers with response.json beside it and counts its calls.
+QString fakeHyprctl(const QString &directory) {
+    const QString command = directory + "/hyprctl";
+    write(command, "#!/bin/bash\necho >> '" + directory.toUtf8() + "/calls'\ncat '" + directory.toUtf8()
+                       + "/response.json'\n");
+    QFile::setPermissions(command, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    return command;
+}
+
+QJsonObject readCatalog(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+}
+
+// The placeholders in a text, sorted: %1 to %99, and the count (%n, %Ln).
+QStringList placeholders(const QString &text) {
+    static const QRegularExpression placeholder("%L?(?:[1-9][0-9]?|n)");
+    QStringList found;
+    for (auto it = placeholder.globalMatch(text); it.hasNext();)
+        found << it.next().captured();
+    found.sort();
+    return found;
+}
+
+// Every text the sources hand to qsTr() or tr(), and whether a call passes it
+// a count. It walks the code a token at a time, so a string never hides a
+// comment or the other way round, C++'s adjacent literals join, and QML's
+// single quotes count. A text that isn't a literal can't be in a catalog.
+QMap<QString, bool> translatables(const QString &folder, QStringList *problems) {
+    QMap<QString, bool> found;
+    for (const QFileInfo &info : QDir(folder).entryInfoList({"*.qml", "*.js", "*.cpp", "*.h"}, QDir::Files)) {
+        QFile file(info.filePath());
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        const QString code = QString::fromUtf8(file.readAll());
+        qsizetype i = 0;
+        auto literal = [&](QString *text) {
+            const QChar quote = code[i++];
+            for (; i < code.size() && code[i] != quote; ++i) {
+                if (code[i] == '\\' && i + 1 < code.size()) {
+                    const QChar escaped = code[++i];
+                    const int digits = escaped == 'u' ? 4 : escaped == 'x' ? 2 : 0;
+                    bool hex = false;
+                    const ushort unit = code.mid(i + 1, digits).toUShort(&hex, 16);
+                    if (digits && hex) {
+                        *text += QChar(unit);
+                        i += digits;
+                    } else {
+                        *text += escaped == 'n' ? QChar('\n') : escaped == 't' ? QChar('\t') : escaped;
+                    }
+                } else {
+                    *text += code[i];
+                }
+            }
+            ++i;
+        };
+        auto skipSpace = [&] {
+            while (i < code.size() && code[i].isSpace())
+                ++i;
+        };
+        while (i < code.size()) {
+            const QChar c = code[i];
+            if (code.mid(i, 2) == "//") {
+                i = code.indexOf('\n', i);
+                if (i < 0)
+                    break;
+            } else if (code.mid(i, 2) == "/*") {
+                i = code.indexOf("*/", i + 2);
+                if (i < 0)
+                    break;
+                i += 2;
+            } else if (c == '"' || c == '\'') {
+                QString skipped;
+                literal(&skipped);
+            } else if (c.isLetter() || c == '_') {
+                const qsizetype start = i;
+                while (i < code.size() && (code[i].isLetterOrNumber() || code[i] == '_'))
+                    ++i;
+                const QString word = code.mid(start, i - start);
+                skipSpace();
+                if ((word != "qsTr" && word != "tr") || i >= code.size() || code[i] != '(')
+                    continue;
+                ++i;
+                skipSpace();
+                if (i >= code.size() || (code[i] != '"' && code[i] != '\'')) {
+                    *problems << info.fileName() + ": not a literal: " + code.mid(start, 40);
+                    continue;
+                }
+                QString text;
+                do {
+                    literal(&text);
+                    skipSpace();
+                } while (i < code.size() && code[i] == '"');
+                // The arguments after the text, to the call's closing parenthesis.
+                int depth = 0, commas = 0;
+                while (i < code.size()) {
+                    const QChar d = code[i];
+                    if (d == '"' || d == '\'') {
+                        QString skipped;
+                        literal(&skipped);
+                        continue;
+                    }
+                    if (d == '(' || d == '[' || d == '{')
+                        ++depth;
+                    else if ((d == ')' || d == ']' || d == '}') && depth-- == 0)
+                        break;
+                    else if (d == ',' && depth == 0)
+                        ++commas;
+                    ++i;
+                }
+                found[text] = found.value(text) || commas >= 2;
+            } else {
+                ++i;
+            }
+        }
+    }
+    return found;
+}
+
+} // namespace
+
+Q_IMPORT_QML_PLUGIN(EchoTorrentPlugin)
+
+// The real window over the fake engine, failing on any QML warning.
+struct Window {
+    QTemporaryDir dir;
+    // Written before the translator and the theme read them.
+    bool prepared;
+    Translator translator{dir.path() + "/language"};
+    Theme theme{dir.path()};
+    Fake fake;
+    QQmlApplicationEngine engine;
+    QStringList warnings;
+    QQuickWindow *window = nullptr;
+
+    explicit Window(const QString &scenario, const QString &language = "en", int textSize = 0)
+        : prepared(write(dir.path() + "/language", language.toUtf8() + "\n")
+                   && (textSize == 0
+                       || write(dir.path() + "/user-shell.toml", "[font]\nbase-size = " + QByteArray::number(textSize) + "\n"))),
+          fake(scenario, false) {
+        QCoreApplication::installTranslator(&translator);
+        Instance<Theme>::ptr = &theme;
+        QObject::connect(&engine, &QQmlEngine::warnings, &engine, [this](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.load(QUrl("qrc:/Main.qml"));
+        if (engine.rootObjects().isEmpty())
+            return;
+        fake->start();
+        window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+    }
+    ~Window() { QCoreApplication::removeTranslator(&translator); }
+
+    QQuickItem *find(const QString &name) const { return item(window->contentItem(), name); }
+    QObject *object(const QString &name) const { return window->findChild<QObject *>(name); }
+    void click(QQuickItem *target) const {
+        QTest::mouseClick(window, Qt::LeftButton, {},
+                          target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint());
+    }
+};
+
+class FakePicker : public FilePicker {
+public:
+    QUrl choice;
+    int opened = 0;
+    void openTorrent() override {
+        ++opened;
+        emit selected(choice);
+    }
+};
+
+// A picture of the window in $ECHO_TEST_SHOTS, for a person to look at.
+void shot(const Window &w, const QString &name) {
+    const QString folder = qEnvironmentVariable("ECHO_TEST_SHOTS");
+    if (!folder.isEmpty())
+        w.window->grabWindow().save(folder + "/" + name + ".png");
+}
+
+class UiTests : public QObject {
+    Q_OBJECT
+
+private slots:
+    void initTestCase() {
+        QQuickStyle::setStyle("Material");
+        qputenv("ECHO_APP_UPDATES", "current"); // never the network
+    }
+
+    void themeFallsBack() {
+        QTemporaryDir dir;
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QColor("#FFD60A"));
+        QCOMPARE(theme.accentForeground(), QColor("black"));
+        QVERIFY(!theme.light());
+        QCOMPARE(theme.radius(), 0);
+        QCOMPARE(theme.textSize(), 12);
+    }
+
+    void themeTextSizeFollowsShellToml() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(write(dir.path() + "/theme/shell.toml", "[font]\nbase-size = 14\n"));
+        const QString user = dir.path() + "/shell.toml";
+        QVERIFY(write(user, "[bar]\nbase-size = 30\n"));
+        Theme theme(dir.path(), nullptr, {}, {}, user);
+        QCOMPARE(theme.textSize(), 14);
+        QVERIFY(write(user, "[font]\nbase-size = 16 # bigger\n"));
+        QTRY_COMPARE(theme.textSize(), 16);
+    }
+
+    void themeReadsThePalette() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(write(dir.path() + "/theme/colors.toml", "mode = \"light\"\n"
+                                                         "theme_type = \"dark\"\n"
+                                                         "accent = \"#112233\"\n"
+                                                         "bg = #fafafa # paper\n"
+                                                         "foreground = '#202020'\n"
+                                                         "color1 = \"#aa0000\"\n"));
+
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QColor("#112233"));
+        QCOMPARE(theme.accentForeground(), QColor("white"));
+        QCOMPARE(theme.background(), QColor("#fafafa"));
+        QCOMPARE(theme.foreground(), QColor("#202020"));
+        QCOMPARE(theme.colors().value("red").value<QColor>(), QColor("#aa0000"));
+        QVERIFY(theme.light());
+    }
+
+    void themeAsksHyprlandAgainOnlyWhenItReloads() {
+        // The fake Hyprland lives outside the theme directory, whose changes
+        // the Theme also follows.
+        QTemporaryDir dir, hypr;
+        const QString command = fakeHyprctl(hypr.path());
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":4}"));
+        QLocalServer events;
+        QVERIFY(events.listen(hypr.filePath("events.sock")));
+
+        // Once on start, and once more when the event socket connects.
+        Theme theme(dir.path(), nullptr, command, events.fullServerName());
+        QTRY_VERIFY(events.hasPendingConnections());
+        QLocalSocket *hyprland = events.nextPendingConnection();
+        QTRY_COMPARE(lines(hypr.filePath("calls")), 2);
+        QTRY_COMPARE(theme.radius(), 4);
+
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":10}"));
+        QTest::qWait(300);
+        QCOMPARE(lines(hypr.filePath("calls")), 2);
+        // Events arrive in pieces; only a whole configreloaded line counts.
+        hyprland->write("activewindow>>kitty,~\nconfigrel");
+        hyprland->flush();
+        QTest::qWait(100);
+        QCOMPARE(lines(hypr.filePath("calls")), 2);
+        hyprland->write("oaded>>\n");
+        QTRY_COMPARE(theme.radius(), 10);
+        QCOMPARE(lines(hypr.filePath("calls")), 3);
+    }
+
+    // `omarchy toggle animations` reloads Hyprland, which says so.
+    void themeFollowsTheAnimationsToggle() {
+        QTemporaryDir dir, hypr;
+        const QString command = fakeHyprctl(hypr.path());
+        const auto answer = [&hypr](const char *enabled) {
+            return write(hypr.filePath("response.json"),
+                         QByteArray("{\"option\": \"decoration:rounding\", \"int\": 6, \"set\": true}\n\n\n"
+                                    "{\"option\": \"animations:enabled\", \"bool\": ")
+                             + enabled + ", \"set\": true}\n");
+        };
+        QVERIFY(answer("false"));
+        QLocalServer events;
+        QVERIFY(events.listen(hypr.filePath("events.sock")));
+        Theme theme(dir.path(), nullptr, command, events.fullServerName());
+        QTRY_VERIFY(!theme.animations());
+        QVERIFY(theme.reducedMotion());
+        QCOMPARE(theme.radius(), 6);
+        QTRY_VERIFY(events.hasPendingConnections());
+        QLocalSocket *hyprland = events.nextPendingConnection();
+        QVERIFY(answer("true"));
+        hyprland->write("configreloaded>>\n");
+        QTRY_VERIFY(theme.animations());
+        QCOMPARE(theme.radius(), 6);
+    }
+
+    void themeReachesHyprlandOnceItListens() {
+        QTemporaryDir dir, hypr;
+        const QString command = fakeHyprctl(hypr.path());
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":4}"));
+        Theme theme(dir.path(), nullptr, command, hypr.filePath("events.sock"));
+        QTRY_COMPARE(theme.radius(), 4);
+
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":8}"));
+        QLocalServer events;
+        QVERIFY(events.listen(hypr.filePath("events.sock")));
+        QTRY_VERIFY_WITH_TIMEOUT(events.hasPendingConnections(), 5000);
+        QTRY_COMPARE(theme.radius(), 8);
+    }
+
+    void translatorFallsBackToEnglish() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.language(), QString("en"));
+        QVERIFY(translator.translate("Main", "Save").isNull());
+    }
+
+    void translatorFollowsTheLanguageFile() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/language", "pt-BR\n"));
+        QVERIFY(write(dir.path() + "/pt.json", R"({"Save": "Guardar", "Open": "Abrir"})"));
+        QVERIFY(write(dir.path() + "/pt-BR.json", R"({"Save": "Salvar"})"));
+
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.language(), QString("pt-BR"));
+        QCOMPARE(translator.translate("Main", "Save"), QString("Salvar"));
+        QCOMPARE(translator.translate("Main", "Open"), QString("Abrir"));
+        QVERIFY(translator.translate("Main", "Quit").isNull());
+    }
+
+    void translatorSeesAFirstPick() {
+        // Before the first pick there is no ~/.config/omarchy to watch.
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/da.json", R"({"Save": "Gem"})"));
+        Translator translator(dir.path() + "/omarchy/language", dir.path());
+        QVERIFY(QDir(dir.path()).mkpath("omarchy"));
+        QVERIFY(write(dir.path() + "/omarchy/language", "da\n"));
+        QTRY_COMPARE(translator.translate("Main", "Save"), QString("Gem"));
+    }
+
+    void translatorPicksPluralForms() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/language", "ru\n"));
+        QVERIFY(write(dir.path() + "/en.json", R"({"%n clips": {"one": "%n clip", "other": "%n clips"},
+                                                   "%n files": {"one": "%n file", "other": "%n files"}})"));
+        QVERIFY(write(dir.path() + "/ru.json", R"({"%n clips": {"one": "%n клип", "few": "%n клипа", "many": "%n клипов", "other": "%n клипа"}})"));
+
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 21), QString("%n клип"));
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 22), QString("%n клипа"));
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 25), QString("%n клипов"));
+        // An untranslated counted string falls back to English, with English rules.
+        QCOMPARE(translator.translate("Main", "%n files", nullptr, 21), QString("%n files"));
+    }
+
+    void englishCatalogListsEveryString() {
+        // en.json is what translators work from: every text the sources
+        // translate is in it, as itself or, when counted, as its English
+        // plural forms, and nothing else is.
+        const QString sources = QFileInfo(QFINDTESTDATA("../src/main.cpp")).absolutePath();
+        QStringList problems;
+        QMap<QString, bool> used = translatables(sources, &problems);
+        const auto qml = translatables(sources + "/../qml", &problems);
+        for (auto it = qml.begin(); it != qml.end(); ++it)
+            used[it.key()] = used.value(it.key()) || it.value();
+        const QJsonObject english = readCatalog(sources + "/i18n/en.json");
+        for (auto it = used.begin(); it != used.end(); ++it) {
+            const QJsonValue value = english.value(it.key());
+            if (value.isUndefined())
+                problems << "missing from en.json: " + it.key();
+            else if (it.value() && (value.toObject().keys() != QStringList{"one", "other"}
+                                    || value.toObject().value("other").toString() != it.key()))
+                problems << "counted, so needs its one and other forms: " + it.key();
+            else if (!it.value() && value.toString() != it.key())
+                problems << "should be itself: " + it.key();
+        }
+        for (const QString &key : english.keys())
+            if (!used.contains(key))
+                problems << "in en.json but no source translates it: " + key;
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void catalogsMatchTheEnglishOne() {
+        // A catalog may lack a string (it shows in English meanwhile), but what
+        // it has translates something in en.json, with the same placeholders,
+        // and a counted string has every form its language uses.
+        const QString folder = QFileInfo(QFINDTESTDATA("../src/i18n/en.json")).absolutePath();
+        const QJsonObject english = readCatalog(folder + "/en.json");
+        QStringList problems;
+        for (const QFileInfo &file : QDir(folder).entryInfoList({"*.json"}, QDir::Files)) {
+            const QString code = file.completeBaseName();
+            const QJsonObject catalog = readCatalog(file.filePath());
+            if (catalog.isEmpty())
+                problems << code + ": not a JSON object, or empty";
+            // Some languages reach a form only at a million ("many" in French).
+            QSet<QString> categories{"other", Translator::pluralCategory(code, 1000000)};
+            for (long long n = 0; n <= 1000; ++n)
+                categories << Translator::pluralCategory(code, n);
+            for (auto it = catalog.begin(); it != catalog.end(); ++it) {
+                const QString where = code + ": " + it.key() + ": ";
+                const QJsonValue source = english.value(it.key());
+                if (source.isUndefined()) {
+                    problems << where + "not in en.json";
+                } else if (source.isString()) {
+                    if (!it.value().isString() || it.value().toString().isEmpty())
+                        problems << where + "needs a translation";
+                    else if (placeholders(it.value().toString()) != placeholders(it.key()))
+                        problems << where + "has other placeholders than the English";
+                } else {
+                    const QJsonObject forms = it.value().toObject();
+                    const QStringList wanted = placeholders(source.toObject().value("other").toString());
+                    for (const QString &category : categories)
+                        if (forms.value(category).toString().isEmpty())
+                            problems << where + "needs its " + category + " form";
+                    // A form other than "other" may say its number in words.
+                    for (auto form = forms.begin(); form != forms.end(); ++form) {
+                        const QStringList has = placeholders(form.value().toString());
+                        QStringList needed = wanted;
+                        if (form.key() != "other")
+                            needed.removeIf([&](const QString &p) { return p.endsWith('n') && !has.contains(p); });
+                        if (has != needed)
+                            problems << where + form.key() + " has other placeholders than the English";
+                    }
+                }
+            }
+        }
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void windowLoadsInEveryScenario_data() {
+        QTest::addColumn<int>("rows");
+        for (const QString &scenario : FakeBackend::scenarios()) {
+            const int rows = scenario == "preparing" ? 2
+                : scenario == "pending" ? 1
+                : scenario == "many" ? 300
+                : scenario == "filling" ? 3
+                : scenario == "empty" || scenario == "engine-stopped" || scenario == "error" ? 0 : 8;
+            QTest::newRow(qPrintable(scenario)) << rows;
+        }
+    }
+
+    void windowLoadsInEveryScenario() {
+        QFETCH(int, rows);
+        // A temp language and theme, so the test never depends on the desktop's.
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Instance<Theme>::ptr = &theme;
+        Fake fake(QTest::currentDataTag(), false);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        fake->start();
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *state = item(window->contentItem(), "stateText");
+        QVERIFY(state);
+        QCOMPARE(state->property("text").toString(), fake->engine.stateText());
+        auto *list = item(window->contentItem(), "list");
+        QVERIFY(list);
+        QTRY_COMPARE(list->property("count").toInt(), rows);
+        fake->engine.addMagnet("not a magnet");
+        QCOMPARE(item(window->contentItem(), "toast")->property("text").toString(),
+                 QString("That isn't a magnet link"));
+        fake.backend->tick();
+        QTest::qWait(50);
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    // The button is off and can't be hovered meanwhile, so the window says it.
+    void saysThatItIsEjectingWhileItIs() {
+        Window w("normal");
+        QVERIFY(w.window);
+        auto *toast = w.find("toast");
+        QVERIFY(toast && !toast->isVisible());
+        EngineStatus status;
+        status.driveName = "LIBRARY";
+        status.driveRemovable = true;
+        status.ejecting = true;
+        emit w.fake.backend->engineChanged(status);
+        QTRY_VERIFY(toast->isVisible());
+        QCOMPARE(toast->property("text").toString(), QString("Echo is ejecting LIBRARY"));
+        status.ejecting = false;
+        emit w.fake.backend->engineChanged(status);
+        QTRY_VERIFY(!toast->isVisible());
+    }
+
+    void safeToUnplugGoesTheMomentTheDriveIsMounted() {
+        Window w("normal");
+        QVERIFY(w.window);
+        auto *toast = w.find("toast");
+        EngineStatus status;
+        status.driveName = "LIBRARY";
+        status.driveMounted = false;
+        emit w.fake.backend->engineChanged(status);
+        emit w.fake.backend->actionFinished("eject", true, "Safe to unplug LIBRARY");
+        QTRY_VERIFY(toast->isVisible());
+        status.driveMounted = true;
+        emit w.fake.backend->engineChanged(status);
+        QVERIFY(!toast->isVisible());
+        // Gone, not hidden until the drive goes again.
+        status.driveMounted = false;
+        emit w.fake.backend->engineChanged(status);
+        QVERIFY(!toast->isVisible());
+    }
+
+    // At the smallest window the app allows, in each language and at a larger
+    // text size, every button and line of a dialog is inside it and whole.
+    void dialogsFitTheSmallestWindow_data() {
+        QTest::addColumn<QString>("language");
+        QTest::addColumn<int>("textSize");
+        for (const char *language : {"en"})
+            for (int size : {0, 16})
+                QTest::addRow("%s %d", language, size) << QString(language) << size;
+    }
+    void dialogsFitTheSmallestWindow() {
+        QFETCH(QString, language);
+        QFETCH(int, textSize);
+        Window w("normal", language, textSize);
+        QVERIFY(w.window);
+        QTRY_COMPARE(w.translator.language(), language);
+        w.window->resize(w.window->minimumWidth(), w.window->minimumHeight());
+        QTRY_COMPARE(w.window->contentItem()->width(), qreal(w.window->minimumWidth()));
+
+        const QVariantMap updates{{"state", "available"}, {"statusMessage", ""}, {"autoCheck", true},
+            {"items", QVariantList{QVariantMap{{"kind", "engine"}, {"name", "Transmission"}, {"latest", "4.1.99"},
+                                               {"security", true}},
+                                   QVariantMap{{"kind", "system"}, {"name", "Echo"}, {"latest", "folders"}}}}};
+        for (const char *name : {"removeDialog", "moveDialog", "addDialog", "shortcuts", "updatesPopover"}) {
+            QObject *dialog = w.object(name);
+            QVERIFY2(dialog, name);
+            if (QByteArray(name) == "updatesPopover")
+                dialog->setProperty("updates", updates);
+            if (dialog->property("torrentName").isValid())
+                dialog->setProperty("torrentName", "A film");
+            QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
+            QTRY_VERIFY2(dialog->property("opened").toBool(), name);
+            QTest::qWait(100);
+            auto *frame = dialog->property("contentItem").value<QQuickItem *>()->parentItem();
+            const QRectF outer = frame->mapRectToScene(QRectF(0, 0, frame->width(), frame->height()));
+            QVERIFY2(outer.left() >= 0 && outer.right() <= w.window->width() && outer.top() >= 0
+                         && outer.bottom() <= w.window->height(), name);
+            QStringList wrong;
+            const std::function<void(QQuickItem *)> look = [&](QQuickItem *from) {
+                for (QQuickItem *child : from->childItems()) {
+                    if (!child->isVisible())
+                        continue;
+                    const QString text = child->property("text").toString();
+                    const QRectF at = child->mapRectToScene(QRectF(0, 0, child->width(), child->height()));
+                    if (!text.isEmpty()
+                        && (at.left() < outer.left() - 0.5 || at.right() > outer.right() + 0.5
+                            || child->property("truncated").toBool()
+                            // A button narrower than its words cuts them off.
+                            || (child->property("display").isValid() && child->width() + 0.5 < child->implicitWidth())))
+                        wrong << text;
+                    look(child);
+                }
+            };
+            look(frame);
+            QVERIFY2(wrong.isEmpty(), qPrintable(QString("%1: %2").arg(name, wrong.join(" | "))));
+            QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+        }
+    }
+
+    void theFooterFitsTheSmallestWindow_data() {
+        dialogsFitTheSmallestWindow_data();
+    }
+    void theFooterFitsTheSmallestWindow() {
+        QFETCH(QString, language);
+        QFETCH(int, textSize);
+        Window w("normal", language, textSize);
+        QVERIFY(w.window);
+        QTRY_COMPARE(w.translator.language(), language);
+        w.window->resize(w.window->minimumWidth(), w.window->minimumHeight());
+        QTRY_COMPARE(w.window->contentItem()->width(), qreal(w.window->minimumWidth()));
+        QTest::qWait(200);
+        shot(w, QString("footer-%1-%2").arg(language).arg(textSize));
+        for (const char *name : {"slow", "updatesButton", "settingsButton"}) {
+            QQuickItem *button = w.find(name);
+            QVERIFY2(button && button->isVisible(), name);
+            const QRectF at = button->mapRectToScene(QRectF(0, 0, button->width(), button->height()));
+            QVERIFY2(button->width() + 0.5 >= button->implicitWidth() && at.right() <= w.window->width(), name);
+        }
+        QQuickItem *speeds = w.find("footerSpeeds");
+        QVERIFY(speeds);
+        const QRectF at = speeds->mapRectToScene(QRectF(0, 0, speeds->width(), speeds->height()));
+        QVERIFY2(speeds->width() + 0.5 >= speeds->implicitWidth() && at.right() <= w.window->width(),
+                 qPrintable(QString("speeds end at %1").arg(at.right())));
+    }
+
+    void stoppedEngineTurnsOffWhatNeedsIt() {
+        Window w("pending");
+        QVERIFY(w.window);
+        for (const char *name : {"pauseAll", "resumeAll", "slow"})
+            QVERIFY2(!w.find(name)->isEnabled(), name);
+        QVERIFY(w.find("add")->isEnabled());
+        QVERIFY(w.find("downBanner")->isVisible());
+        // What waits says so, and offers nothing it can't do.
+        auto *list = w.find("list");
+        QTRY_COMPARE(list->property("count").toInt(), 1);
+        QVERIFY(w.find("status") && w.find("status")->property("text").toString() == "Waiting for the engine");
+        QVERIFY(!w.find("pauseResume")->isVisible());
+        w.click(w.find("startEngine"));
+        QTRY_VERIFY(w.find("pauseAll")->isEnabled());
+        QVERIFY(w.find("resumeAll")->isEnabled() && w.find("slow")->isEnabled());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // The filter must give the keys back, or Space types into it.
+    void rowsTakeTheKeysBackFromTheFilter() {
+        Window w("normal");
+        QVERIFY(w.window);
+        auto *list = w.find("list");
+        QTRY_VERIFY(list->property("count").toInt() > 1);
+        QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
+        const QString hash = w.fake->torrents.row(0).value("hash").toString();
+        w.click(w.find("status")->parentItem());
+        QTest::keyClick(w.window, Qt::Key_Space);
+        QTRY_COMPARE(w.fake->torrents.get(hash).value("state").toString(), QString("paused"));
+        // Escape clears the filter and leaves it.
+        QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
+        QTest::keyClick(w.window, Qt::Key_A);
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTest::keyClick(w.window, Qt::Key_Space);
+        QTRY_COMPARE(w.fake->torrents.get(hash).value("state").toString(), QString("downloading"));
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    void offersMoviesOnlyForVideo() {
+        Window w("normal");
+        QVERIFY(w.window);
+        int offered = 0;
+        for (int i = 0; i < w.fake->torrents.count(); ++i)
+            offered += w.fake->torrents.row(i).value("video").toBool();
+        QCOMPARE(offered, 1);
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // Only the rows in view exist, however long the list.
+    void aLongListBuildsOnlyWhatShows() {
+        Window w("many");
+        QVERIFY(w.window);
+        auto *list = w.find("list");
+        QTRY_COMPARE(list->property("count").toInt(), 300);
+        auto *content = list->property("contentItem").value<QQuickItem *>();
+        QVERIFY(content->childItems().size() < 40);
+        QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtEnd"));
+        QTRY_VERIFY(content->childItems().size() < 40);
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    void anErroredTorrentOffersResume() {
+        Window w("normal");
+        QVERIFY(w.window);
+        const QString hash = w.fake.hashIn("error");
+        for (int i = 0; i < 7; ++i)
+            QTest::keyClick(w.window, Qt::Key_Down);
+        QTest::keyClick(w.window, Qt::Key_Down);
+        QTest::keyClick(w.window, Qt::Key_Space);
+        QTRY_COMPARE(w.fake->torrents.get(hash).value("state").toString(), QString("downloading"));
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    void shortcutsShowAndQuitCloses() {
+        Window w("normal");
+        QVERIFY(w.window);
+        auto *dialog = w.object("shortcuts");
+        QVERIFY(dialog);
+        QTest::keyClick(w.window, Qt::Key_Question, Qt::ShiftModifier);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        // Typed into the filter it is only a character.
+        QTest::keyClick(w.window, Qt::Key_F, Qt::ControlModifier);
+        QTest::keyClick(w.window, Qt::Key_Question, Qt::ShiftModifier);
+        QVERIFY(!dialog->property("visible").toBool());
+        QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
+        QTRY_VERIFY(!w.window->isVisible());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    void stopsAnExposedEngineInOneClick() {
+        Window w("exposed");
+        QVERIFY(w.window);
+        QVERIFY(w.find("exposedBanner")->isVisible());
+        w.click(w.find("stopEngine"));
+        QTRY_COMPARE(w.fake->engine.state(), Engine::Stopped);
+        QVERIFY(!w.find("exposedBanner")->isVisible());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // One banner per trouble, and the right way out of each.
+    void offersTheWayBackToTheVpn() {
+        Window off("vpn-down");
+        QVERIFY(off.window);
+        QVERIFY(!off.find("downBanner")->isVisible());
+        Window back("vpn-back");
+        QVERIFY(back.window);
+        QVERIFY(back.find("downBanner")->isVisible());
+        auto *restart = back.find("restartEngine");
+        QVERIFY(restart && restart->isVisible());
+        QVERIFY(!back.find("startEngine")->isVisible());
+        back.click(restart);
+        QTRY_VERIFY(!back.find("downBanner")->isVisible());
+        QVERIFY2(off.warnings.isEmpty() && back.warnings.isEmpty(),
+                 qPrintable((off.warnings + back.warnings).join('\n')));
+    }
+
+    void saysTheDriveIsBack() {
+        Window w("drive-returns");
+        QVERIFY(w.window);
+        auto *banner = w.find("driveReturnedBanner");
+        QVERIFY(banner && !banner->isVisible());
+        for (int i = 0; i < 3; ++i)
+            w.fake.backend->tick();
+        QTRY_VERIFY(banner->isVisible());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    void driveMissingDisablesPauseResumeAll() {
+        Window w("drive-missing");
+        QVERIFY(w.window);
+        QVERIFY(!w.find("pauseAll")->isEnabled());
+        QVERIFY(!w.find("resumeAll")->isEnabled());
+        for (QQuickItem *btn : w.window->findChildren<QQuickItem *>("moveToMovies"))
+            QVERIFY(!btn->isVisible());
+        for (QQuickItem *btn : w.window->findChildren<QQuickItem *>("pauseResume"))
+            QVERIFY(!btn->isVisible());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // The real singleton's states, numbers and all, through the bridge.
+    void showsARenameAndUndoesIt() {
+        Window w("renamed");
+        QVERIFY(w.window);
+        QQuickItem *note = w.find("renameNote");
+        QVERIFY(note);
+        QTRY_VERIFY(w.find("renameStrip")->isVisible());
+        QCOMPARE(note->property("textFormat").toInt(), int(Qt::PlainText));
+        QVERIFY(note->property("text").toString().contains("The Paper Lighthouse (2019) (1080p)"));
+        QVERIFY(!w.find("renameNow")->isVisible());
+        QTest::qWait(200);
+        shot(w, "renamed");
+        w.click(w.find("renameUndo"));
+        QTRY_VERIFY(!w.find("renameStrip")->isVisible());
+        QCOMPARE(w.warnings, QStringList());
+    }
+
+    void offersAnEditableName() {
+        Window w("rename-offer");
+        QVERIFY(w.window);
+        QTRY_VERIFY(w.find("renameStrip")->isVisible());
+        QVERIFY(w.find("renameNow")->isVisible());
+        QTest::qWait(200);
+        shot(w, "offer");
+        w.click(w.find("renameEdit"));
+        QTRY_VERIFY(w.find("renameField") && w.find("renameField")->isVisible());
+        QTest::qWait(400);
+        shot(w, "offer-edit");
+        w.click(w.find("renameNow"));
+        QTRY_VERIFY(!w.find("renameNow")->isVisible());
+        QTest::qWait(200);
+        QCOMPARE(w.window->property("toastMessage").toString(), QString()); // said once, at the top
+        shot(w, "details-undo");
+        QCOMPARE(w.warnings, QStringList());
+    }
+
+    void switchesAutomaticRenamingOff() {
+        Window w("normal");
+        QVERIFY(w.window);
+        QVERIFY(w.fake->movies.autoRename());
+        w.click(w.find("settingsButton"));
+        QObject *toggle = w.object("autoRename");
+        QVERIFY(toggle);
+        QTRY_VERIFY(toggle->property("visible").toBool());
+        QVERIFY(toggle->property("checked").toBool());
+        QTest::qWait(400);
+        shot(w, "settings");
+        auto *item = qobject_cast<QQuickItem *>(toggle);
+        w.click(item);
+        QTRY_VERIFY(!w.fake->movies.autoRename());
+        QCOMPARE(w.warnings, QStringList());
+    }
+
+    void showsEveryUpdateState_data() {
+        QTest::addColumn<QString>("scenario");
+        for (const QString &scenario : Updates::scenarios())
+            QTest::newRow(qPrintable(scenario)) << scenario;
+    }
+    void showsEveryUpdateState() {
+        QFETCH(QString, scenario);
+        Window w("normal");
+        QVERIFY(w.window);
+        QVERIFY(w.find("updatesButton")->isVisible());
+        QObject *bridge = w.object("updatesBridge");
+        QVERIFY(bridge);
+        Updates updates(Update::Options{}, scenario);
+        bridge->setProperty("backend", QVariant::fromValue<QObject *>(&updates));
+        QCOMPARE(bridge->property("state").toString(), Updates::stateName(updates.state()));
+        QCOMPARE(bridge->property("statusMessage").toString(), updates.progressText());
+        QCOMPARE(bridge->property("checked").toBool(), scenario != "checking");
+        auto *strip = w.find("updateStrip");
+        QVERIFY(strip);
+        const bool shown = updates.state() != Updates::Idle && updates.state() != Updates::Checking;
+        QCOMPARE(strip->isVisible(), shown);
+        if (shown) {
+            const QString text = w.find("updateStripText")->property("text").toString();
+            if (updates.state() != Updates::Available || scenario == "system")
+                QCOMPARE(text, updates.progressText());
+            else if (scenario == "security")
+                QVERIFY2(text.startsWith("Security update:") && !text.contains("%"), qPrintable(text));
+            else
+                QVERIFY2(text.contains("Echo") && text.contains("0.2.0"), qPrintable(text));
+        }
+        // The updater's words can hold a build's output: never read as markup.
+        auto *status = w.object("updatesStatusText");
+        QVERIFY(status);
+        QCOMPARE(status->property("textFormat").toInt(), int(Qt::PlainText));
+        QCOMPARE(w.find("updateStripText")->property("textFormat").toInt(), int(Qt::PlainText));
+        QCOMPARE(w.warnings, QStringList());
+        bridge->setProperty("backend", QVariant::fromValue<QObject *>(nullptr));
+    }
+
+    void preparingShowsHowFar() {
+        Window w("preparing");
+        QVERIFY(w.window);
+        auto *bar = w.find("prepareBar");
+        QVERIFY(bar && bar->isVisible());
+        QTRY_COMPARE(bar->width(), bar->parentItem()->width() * 0.4);
+    }
+
+    void browsingAddsWhatIsChosen() {
+        Window w("empty");
+        QVERIFY(w.window);
+        QVERIFY(write(w.dir.filePath("Void Linux.torrent"), "x"));
+        FakePicker picker;
+        picker.choice = QUrl::fromLocalFile(w.dir.filePath("Void Linux.torrent"));
+        w.fake->engine.setFilePicker(&picker);
+        QTest::keyClick(w.window, Qt::Key_O, Qt::ControlModifier);
+        auto *dialog = w.object("addDialog");
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        auto *browse = dialog->findChild<QQuickItem *>("browse");
+        QVERIFY(browse);
+        w.click(browse);
+        QCOMPARE(picker.opened, 1);
+        QTRY_COMPARE(w.fake->torrents.count(), 1);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // A later answer updates an offered name, never a typed one.
+    void asksAgainForTheFilmsName() {
+        Window w("normal");
+        QVERIFY(w.window);
+        QString hash;
+        for (int i = 0; i < w.fake->torrents.count(); ++i)
+            if (w.fake->torrents.row(i).value("name").toString().startsWith("The.Paper"))
+                hash = w.fake->torrents.row(i).value("hash").toString();
+        auto *dialog = w.object("moveDialog");
+        dialog->setProperty("torrentHash", hash);
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        auto *field = dialog->findChild<QQuickItem *>("folderName");
+        QVERIFY(field);
+        field->setProperty("text", "stale");
+        dialog->setProperty("offered", "stale");
+        emit w.fake.backend->movieSuggestionChanged(hash);
+        QCOMPARE(field->property("text").toString(), QString("The Paper Lighthouse (2019)"));
+        field->forceActiveFocus();
+        QTest::keyClick(w.window, Qt::Key_End);
+        QTest::keyClick(w.window, Qt::Key_X);
+        emit w.fake.backend->movieSuggestionChanged(hash);
+        QCOMPARE(field->property("text").toString(), QString("The Paper Lighthouse (2019)x"));
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    void echoIconRendersTintsAndScales() {
+        QQmlEngine engine;
+        engine.addImportPath(QCoreApplication::applicationDirPath());
+        QStringList warnings;
+        QObject::connect(&engine, &QQmlEngine::warnings, &engine, [&](const QList<QQmlError> &errs) {
+            for (const auto &e : errs)
+                warnings << e.toString();
+        });
+        QQmlComponent comp(&engine, QUrl(QStringLiteral("qrc:/EchoIcon.qml")));
+        QVERIFY2(comp.isReady(), qPrintable(comp.errorString()));
+        std::unique_ptr<QQuickItem> icon(qobject_cast<QQuickItem *>(comp.create()));
+        QVERIFY(icon);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+
+        const QStringList names = {
+            "pause", "play", "folder", "search", "info", "eject",
+            "close", "plus", "minus", "chevron", "trash", "settings"
+        };
+        auto *img = icon->findChild<QQuickItem *>();
+        QVERIFY(img);
+        for (const auto &name : names) {
+            icon->setProperty("name", name);
+            icon->setProperty("color", QColor("#7aa2f7"));
+            icon->setProperty("size", 16.0);
+            QTRY_COMPARE(img->property("status").toInt(), 1 /* Image.Ready */);
+            const QString src = img->property("source").toString();
+            QVERIFY2(src.startsWith("data:image/svg+xml;utf8,"), qPrintable(name + ": " + src));
+            QVERIFY2(src.contains("rgb(122,162,247)"), qPrintable(name + ": " + src));
+            QVERIFY2(src.contains("stroke-opacity='1.000'"), qPrintable(name + ": " + src));
+            if (name == "play")
+                QVERIFY2(src.contains("fill='rgb(122,162,247)' fill-opacity='1.000'"), qPrintable(src));
+            else
+                QVERIFY2(src.contains("fill='none'"), qPrintable(src));
+        }
+
+        // Translucent disabled/hover color must use rgb(...) + opacity, never #AARRGGBB.
+        icon->setProperty("name", "play");
+        icon->setProperty("color", QColor::fromRgbF(1.0, 0.0, 0.0, 0.35));
+        const QString translucentSrc = img->property("source").toString();
+        QVERIFY2(translucentSrc.contains("rgb(255,0,0)"), qPrintable(translucentSrc));
+        QVERIFY2(translucentSrc.contains("stroke-opacity='0.350'"), qPrintable(translucentSrc));
+        QVERIFY2(translucentSrc.contains("fill-opacity='0.350'"), qPrintable(translucentSrc));
+        QVERIFY2(!translucentSrc.contains('#'), qPrintable(translucentSrc));
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+
+        // Source size scales with dpr (>= 16 at 1x).
+        const QSize sz = img->property("sourceSize").toSize();
+        QVERIFY(sz.width() >= 16 && sz.height() >= 16);
+    }
+};
+
+QTEST_MAIN(UiTests)
+#include "ui_tests.moc"

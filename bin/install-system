@@ -1,0 +1,434 @@
+#!/bin/bash
+# Installs the parts of Echo that need root: the engine's system unit (its VPN
+# kill switch), the nftables lock under it, the resolver file it uses, the NetworkManager script that
+# restarts it when the VPN comes back, and the polkit rule that lets you start
+# and stop it. Then enables your own helper unit (it guards the drives), which
+# `cmake --install` put in place, so it runs from login. Running it again is
+# harmless. The engine itself is enabled at boot only with --enable. If a
+# running engine doesn't come back under the new files, the old ones are put back.
+#
+#   bin/install-system [--dry-run] [--yes] [--enable] [--binary PATH]
+#
+# DESTDIR=folder writes everything below that folder instead, without root and
+# without touching systemd: for looking at what would be installed, and tests.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+dry=0 yes=0 enable=0
+binary="$HOME/.local/bin/echo-torrent"
+while (($#)); do
+  case "$1" in
+    --dry-run) dry=1 ;;
+    --yes) yes=1 ;;
+    --enable) enable=1 ;;
+    --binary) binary="${2:?--binary needs a path}"; shift ;;
+    -h|--help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+  shift
+done
+
+dest="${DESTDIR:-}"
+die() { echo "install-system: $*" >&2; exit 1; }
+[[ $EUID -ne 0 ]] || die "run it as the user whose engine this is, not as root; it asks sudo itself"
+user="$(id -un)"
+[[ $user =~ ^[a-z_][a-z0-9_-]*$ ]] || die "unexpected user name: $user"
+# These go into a unit file, where spaces and % mean something else.
+plain='^/[A-Za-z0-9._/+-]+$'
+[[ $HOME =~ $plain ]] || die "a home folder with such characters isn't supported: $HOME"
+[[ $binary =~ $plain ]] || die "a binary path with such characters isn't supported: $binary"
+# Installed beside the app; a build folder has it in engine/ (as health.cpp looks).
+engine="$(dirname "$binary")/../lib/echo-torrent/echo-torrent-engine"
+[[ -x $engine || ! -x $(dirname "$binary")/engine/echo-torrent-engine ]] || engine="$(dirname "$binary")/engine/echo-torrent-engine"
+engine="$(realpath -m "$engine")"
+[[ $engine =~ $plain ]] || die "an engine path with such characters isn't supported: $engine"
+[[ -x $binary ]] || die "no Echo at $binary. Install it first: cmake --install build --prefix ~/.local"
+# (DESTDIR only looks at what would be installed.)
+[[ -n ${DESTDIR:-} || -x $engine ]] || die "no engine at $engine. Install it with Echo: cmake --install build --prefix ~/.local"
+resolvconf="$(readlink -f /etc/resolv.conf)"
+[[ $resolvconf =~ $plain ]] || die "can't tell where /etc/resolv.conf leads"
+
+# ---- What the engine may reach -----------------------------------------------
+# Only these folders, checked here and written into root's unit, so nothing can
+# widen them but this script, run by you. They come from echo-torrent.json, which
+# the engine can't write.
+config="$HOME/.config/echo-torrent/echo-torrent.json"
+engine_dir="$HOME/.config/echo-torrent/engine"
+staging_dir="$HOME/.config/echo-torrent/staging"
+command -v jq >/dev/null || die "jq is needed to read Echo's folders"
+[[ -n ${DESTDIR:-} ]] || command -v nft >/dev/null || die "nftables is needed for the engine's lock: sudo pacman -S nftables"
+[[ -n ${DESTDIR:-} ]] || command -v wg >/dev/null || die "wireguard-tools is needed for the engine's lock: sudo pacman -S wireguard-tools"
+if [[ -e $config ]]; then
+  jq -e 'type == "object" and ([.downloadDir, .moviesDir, .mount]
+         | all(. == null or (type == "string" and (test("[[:cntrl:]]") | not))))' "$config" >/dev/null 2>&1 ||
+    die "can't use $config: it must be an object whose folders are plain strings"
+fi
+has() { [[ -e $config ]] && jq -e --arg k "$1" 'has($k)' "$config" >/dev/null; }
+setting() { [[ ! -e $config ]] || jq -r --arg k "$1" '.[$k] // ""' "$config"; }
+# The XDG folder as Echo (Qt) reads it: xdg_dir NAME FALLBACK
+xdg_dir() {
+  local value=""
+  if [[ -r $HOME/.config/user-dirs.dirs ]]; then
+    value="$(sed -n "s|^XDG_$1_DIR=\"\(.*\)\"[[:space:]]*\$|\1|p" "$HOME/.config/user-dirs.dirs" | tail -n1)"
+  fi
+  value="${value/#\$HOME/$HOME}"
+  [[ $value == /* ]] || value="$HOME/$2"
+  echo "${value%/}"
+}
+# The mount point a folder under the drive folders needs, or nothing.
+drive_of() {
+  local IFS=/ parts
+  read -r -a parts <<<"${1#/}"
+  if [[ $1 == /run/media/* ]] && ((${#parts[@]} >= 4)); then
+    echo "/${parts[*]:0:4}"
+  elif [[ $1 == /media/* || $1 == /mnt/* ]]; then
+    echo "/${parts[*]:0:2}"
+  fi
+}
+# Prints the folder, tidied, or says why the engine may not have it.
+checked() { # path what
+  local path="$1" bad='["\\'\''%$:*?[]'
+  [[ $path == /* ]] || die "$2 isn't an absolute path: $path"
+  [[ $path != *[[:cntrl:]]* && ! $path =~ $bad ]] || die "$2 has characters Echo won't put in a system file: $path"
+  path="$(realpath -ms -- "$path")"
+  [[ $(realpath -m -- "$path") == "$path" ]] || die "$2 leads through a link, so it isn't used: $path"
+  case "$path" in
+    "$HOME"/*) [[ /${path#"$HOME"/} != */.* ]] || die "$2 is in a hidden folder of your home, which the engine is never given: $path" ;;
+    /media/?* | /mnt/?* | /srv/?* | /run/media/?*/?*) ;;
+    *) die "$2 must be a folder in your home, or on a drive under /media, /mnt, /run/media or /srv: $path" ;;
+  esac
+  [[ $(realpath -m -- "$binary") != "$path"/* && $engine != "$path"/* ]] ||
+    die "$2 holds Echo itself, which the engine mustn't write: $path"
+  echo "$path"
+}
+[[ $(realpath -m -- "$HOME") == "$HOME" ]] || die "a home folder reached through a link isn't supported: $HOME"
+
+download="$(setting downloadDir)"
+[[ -n $download ]] || download="$(xdg_dir DOWNLOAD Downloads)"
+download="$(checked "$download" "the download folder")"
+if has mount; then mount="$(setting mount)"; else mount="$(drive_of "$download")"; fi
+[[ -z $mount ]] || mount="$(checked "$mount" "the drive")"
+movies="$(setting moviesDir)"
+[[ -n $movies ]] || { if [[ -n $mount ]]; then movies="$mount/Movies"; else movies="$(xdg_dir VIDEOS Videos)/Movies"; fi; }
+movies="$(checked "$movies" "the film library")"
+
+# On a drive the whole mount point is given, never a folder in it: a folder
+# mounted apart would keep the drive busy when ejected, would not follow it when
+# it returns, and would turn moving a film into copying it.
+wanted=()
+for folder in "$download" "$movies"; do
+  drive="$(drive_of "$folder")"
+  if [[ -n $mount && ($folder == "$mount" || $folder == "$mount"/*) ]]; then drive="$mount"; fi
+  wanted+=("${drive:-$folder}")
+done
+writable=()
+while IFS= read -r folder; do
+  nested=0
+  for outer in "${writable[@]}"; do [[ $folder == "$outer" || $folder == "$outer"/* ]] && nested=1; done
+  ((nested)) || writable+=("$folder")
+done < <(printf '%s\n' "${wanted[@]}" | LC_ALL=C sort)
+
+# holds PREFIX: is anything writable at or under it?
+holds() {
+  local w
+  for w in "${writable[@]}"; do [[ $w == "$1" || $w == "$1"/* ]] && return 0; done
+  return 1
+}
+quoted() { local text="${1//%/%%}"; printf '"%s"' "$text"; }
+# The other drives (and whatever else) beside the ones given are shut.
+shut() { # folder
+  local entry
+  for entry in "$1"/*; do
+    [[ -d $entry && ! -L $entry ]] || continue
+    if ! holds "$entry"; then
+      if [[ $entry == *[[:cntrl:]\"\\]* ]]; then
+        echo "install-system: can't shut the engine out of an oddly named folder in $1" >&2
+      else
+        echo "InaccessiblePaths=$(quoted "-$entry")"
+      fi
+    elif ! printf '%s\n' "${writable[@]}" | grep -qxF -- "$entry"; then
+      shut "$entry"
+    fi
+  done
+}
+sandbox() {
+  local w tree
+  echo "BindPaths=$(quoted "$engine_dir") $(quoted "-$staging_dir")"
+  echo "BindReadOnlyPaths=$(quoted "-$config") $(quoted "-$HOME/.config/user-dirs.dirs")"
+  # Which filesystem each drive was, so engine-check can tell another one.
+  echo "BindReadOnlyPaths=$(quoted "-${config%/*}/prepare.json") -/dev/disk/by-uuid"
+  echo "BindReadOnlyPaths=$(quoted "-$binary") $(quoted "-${engine%/*}")"
+  # Said outright too: what you or root run later (Echo, the engine, the recipe,
+  # keys and installer beside it) is never the daemon's to write.
+  echo "ReadOnlyPaths=$(quoted "-$binary") $(quoted "-${engine%/*}")"
+  for w in "${writable[@]}"; do
+    case "$w" in
+      "$HOME"/*) echo "BindPaths=$(quoted "-$w")" ;;
+      *) echo "ReadWritePaths=$(quoted "-$w")" ;;
+    esac
+  done
+  # A drive mounted or removed later shows through /media and /run/media.
+  if holds /run/media; then echo "BindPaths=-/run/media"; shut /run/media; fi
+  for tree in /media /mnt; do
+    if holds "$tree"; then shut "$tree"; else echo "InaccessiblePaths=-$tree"; fi
+  done
+}
+
+staging="$(mktemp -d)"
+backup="" changing=0 running=0 probing=0
+trial_dir="" dropin=""
+# Stops it, and takes away what started it that way.
+end_trial() {
+  [[ -n $dropin || -n $trial_dir ]] || return 0
+  if [[ -n $dropin ]]; then
+    "${as_root[@]}" systemctl stop "$unit"
+    "${as_root[@]}" rm -f -- "$dropin/50-trial.conf"
+    "${as_root[@]}" rmdir -- "$dropin" 2>/dev/null
+    "${as_root[@]}" systemctl daemon-reload
+  fi
+  [[ -z $trial_dir ]] || rm -rf -- "$trial_dir"
+  trial_dir="" dropin=""
+}
+finished() {
+  local status=$?
+  set +e
+  # Cut off between the first file and the engine running under them all.
+  if ((probing)); then "${as_root[@]}" systemctl stop "$unit"; fi
+  if ((changing)); then put_back; fi
+  end_trial
+  [[ -z $backup ]] || "${as_root[@]}" rm -rf -- "$backup"
+  rm -rf "$staging"
+  exit "$status"
+}
+trap finished EXIT
+trap 'exit 130' INT TERM HUP
+fill() {
+  sed -e "s|@USER@|$user|g" -e "s|@HOME@|$HOME|g" -e "s|@BINARY@|$binary|g" -e "s|@ENGINE@|$engine|g" \
+      -e "s|@RESOLVCONF@|$resolvconf|g" "$1" >"$2"
+}
+sandbox >"$staging/sandbox"
+fill "$root/share/system/echo-torrent-engine.service.in" "$staging/unit"
+sed -i -e "/^# @SANDBOX@\$/{r $staging/sandbox" -e 'd}' "$staging/unit"
+printf '%s\n' "${writable[@]}" | jq -R . | jq -s '{writable: .}' >"$staging/folders"
+fill "$root/share/system/49-echo-torrent-engine.rules.in" "$staging/rules"
+# What is shown is what gets installed.
+cp "$root/share/system/resolv.conf" "$staging/resolv.conf"
+# Unless the NetworkManager script has since taken the VPN's own servers.
+current="$dest/etc/echo-torrent/resolv.conf"
+if [[ -r $current ]] && head -n1 "$current" | grep -qx '# From surfshark0, by 90-echo-torrent-engine.'; then
+  cp "$current" "$staging/resolv.conf"
+fi
+# And with the servers of a tunnel that is up now, not only at its next connection.
+if [[ -z $dest || -n ${ECHO_INSTALL_TRIAL:-} ]]; then
+  # Said to sh: the copy installed beside the app isn't executable.
+  sh "$root/share/system/90-echo-torrent-engine" --resolvers "$staging/resolv.conf"
+fi
+cp "$root/share/system/90-echo-torrent-engine" "$staging/dispatcher"
+# What Echo compares with what it carries, to tell that this needs running again
+# after an update. The same sum as src/updater.cpp's systemRevision().
+(export LC_ALL=C
+ for f in "$root/bin/install-system" "$root"/share/system/*; do sha256sum <"$f" | cut -c1-64; done |
+   tr -d '\n' | sha256sum | cut -c1-64) >"$staging/revision"
+
+files=(
+  "$root/share/system/engine-lock|/usr/lib/echo-torrent/engine-lock|0755"
+  "$root/share/system/echo-torrent-engine-lock.service.in|/etc/systemd/system/echo-torrent-engine-lock.service|0644"
+  "$staging/unit|/etc/systemd/system/echo-torrent-engine.service|0644"
+  "$staging/folders|/etc/echo-torrent/folders.json|0644"
+  "$staging/resolv.conf|/etc/echo-torrent/resolv.conf|0644"
+  "$staging/dispatcher|/etc/NetworkManager/dispatcher.d/90-echo-torrent-engine|0755"
+  "$staging/rules|/etc/polkit-1/rules.d/49-echo-torrent-engine.rules|0644"
+)
+# A copy of each that anyone can read (polkit's folder can't be), for showing
+# what the next run changes.
+records=/etc/echo-torrent/installed
+for entry in "${files[@]}"; do
+  IFS='|' read -r source target _ <<<"$entry"
+  files+=("$source|$records/${target##*/}|0644")
+done
+# Last: only a run that got this far counts.
+files+=("$staging/revision|/etc/echo-torrent/system-revision|0644")
+
+changes() {
+  local entry source target old
+  echo "What changes in the files root owns:"
+  for entry in "${files[@]}"; do
+    IFS='|' read -r source target _ <<<"$entry"
+    case $target in "$records"/* | */system-revision) continue ;; esac
+    old="$dest$records/${target##*/}"
+    # The resolver file also changes by itself: compared with what is there.
+    [[ -r $old && $target != */resolv.conf ]] || old="$dest$target"
+    if [[ ! -r $old ]]; then
+      echo "== $target: new, or not readable without root. All of it:"
+      old=/dev/null
+    elif cmp -s "$old" "$source"; then
+      echo "== $target: unchanged"
+      continue
+    else
+      echo "== $target:"
+    fi
+    # Nothing in a file may move the cursor or hide a line.
+    diff -u --label "installed $target" --label "new $target" "$old" "$source" |
+      LC_ALL=C sed 's/[\x00-\x08\x0b-\x1f\x7f]/?/g' || true
+  done
+}
+
+echo "Echo, for user $user, running $binary. This installs, owned by root:"
+for entry in "${files[@]}"; do
+  IFS='|' read -r _ target mode <<<"$entry"
+  echo "  $dest$target ($mode)"
+done
+changes
+echo "The engine will be able to write these folders, its own, and nothing else in your home:"
+printf '  %s\n' "${writable[@]}"
+for folder in "${writable[@]}"; do
+  [[ $folder != "$(drive_of "$folder")" ]] || echo "  ($folder is a drive: the engine gets all of it)"
+done
+[[ -n $dest ]] || echo "Then: systemctl daemon-reload, and restart the engine if it is running"
+((enable)) && echo "Then: systemctl enable echo-torrent-engine.service (starts at boot)"
+[[ -n $dest ]] || echo "And as $user: systemctl --user enable echo-torrent-prepare.service (the helper, from login)"
+if [[ -e $HOME/.local/share/systemd/user/echo-torrent-engine.service ]]; then
+  echo "Note: an old user unit is at ~/.local/share/systemd/user/echo-torrent-engine.service; remove it."
+fi
+((dry)) && exit 0
+if ! ((yes)); then
+  read -r -p "Go ahead? [y/N] " answer
+  [[ $answer == [yY] ]] || { echo "Nothing was changed."; exit 130; } # 130: cancelled, not failed
+fi
+
+# ECHO_INSTALL_TRIAL, for tests, does what follows the files below DESTDIR too,
+# with whatever systemctl is on PATH.
+live=0
+[[ -n $dest && -z ${ECHO_INSTALL_TRIAL:-} ]] || live=1
+# Long enough for an engine that dies a while after it starts to be seen.
+settle=30
+[[ -z $dest ]] || settle=${ECHO_INSTALL_SETTLE:-1}
+
+as_root=()
+[[ -n $dest ]] || as_root=(sudo)
+owner=()
+[[ -n $dest ]] || owner=(-o root -g root)
+unit=echo-torrent-engine.service
+
+# The engine is still there a while after it was started: it didn't fail its
+# check, and didn't die at once.
+stays_up() {
+  local i
+  for ((i = 0; i < ${1:-$settle}; i++)); do
+    sleep 1
+    [[ $(systemctl show -p ActiveState --value "$unit") == active ]] || return 1
+  done
+}
+
+# The files as they were, and the engine that ran under them.
+put_back() {
+  changing=0
+  end_trial
+  [[ -n $backup ]] || return 0
+  local i target mode ok=1
+  for i in "${!files[@]}"; do
+    IFS='|' read -r _ target mode <<<"${files[i]}"
+    if "${as_root[@]}" test -e "$backup/$i"; then
+      "${as_root[@]}" install -D "${owner[@]}" -m "$mode" "$backup/$i" "$dest$target" || ok=0
+    else
+      "${as_root[@]}" rm -f -- "$dest$target" || ok=0
+    fi
+  done
+  "${as_root[@]}" systemctl daemon-reload || ok=0
+  "${as_root[@]}" systemctl reset-failed "$unit" 2>/dev/null || true
+  if ((running)); then
+    "${as_root[@]}" systemctl restart "$unit" && stays_up || ok=0
+  else
+    "${as_root[@]}" systemctl stop "$unit" || ok=0
+  fi
+  if ((ok)); then
+    echo "install-system: the old files are back and the engine is as it was." >&2
+  else
+    echo "install-system: couldn't put everything back. See: systemctl status $unit" >&2
+  fi
+}
+
+# A stopped engine is tried on an empty folder of settings of its own, so that
+# no torrent of yours is loaded, let alone run, and on another socket, so that
+# Echo and its helper see no engine and hand it nothing. Yours are not touched.
+start_apart() {
+  local exec
+  exec="$(sed -n 's/^ExecStart=//p' "$dest/etc/systemd/system/$unit")"
+  [[ $exec == *" -g $engine_dir "* && -r $engine_dir/settings.json ]] || return 1
+  trial_dir="$(mktemp -d "$engine_dir/trial.XXXXXX")" || return 1
+  jq 'del(.rpc_bind_address) | ."rpc-bind-address" = "unix:/run/echo-torrent-engine/trial.sock"' \
+    "$engine_dir/settings.json" >"$trial_dir/settings.json" || return 1
+  dropin="$dest/run/systemd/system/$unit.d"
+  printf '[Service]\nExecStart=\nExecStart=%s\n' "${exec/ -g $engine_dir / -g $trial_dir }" >"$staging/apart"
+  "${as_root[@]}" install -D "${owner[@]}" -m 0644 "$staging/apart" "$dropin/50-trial.conf" || return 1
+  "${as_root[@]}" systemctl daemon-reload || return 1
+  "${as_root[@]}" systemctl start "$unit"
+}
+
+# A running engine is what the new files must not break: they are kept, root's
+# own, until it runs under the new ones.
+trial=0
+if ((live)) && [[ -e $dest/etc/systemd/system/$unit ]]; then
+  if systemctl is-active --quiet "$unit"; then
+    running=1 trial=1
+  else
+    # A stopped engine is started to try the new files, and stopped again. Only
+    # if it starts with the files it has now does a failure say anything.
+    probing=1
+    if start_apart && stays_up 5; then trial=1; fi
+    end_trial
+    probing=0
+    "${as_root[@]}" systemctl reset-failed "$unit" 2>/dev/null || true
+    ((trial)) || echo "install-system: the engine doesn't start as things are, so the new files aren't tried." >&2
+  fi
+fi
+if ((trial)); then
+  "${as_root[@]}" install -d "$dest/etc/echo-torrent"
+  backup="$("${as_root[@]}" mktemp -d "$dest/etc/echo-torrent/before.XXXXXX")"
+  for i in "${!files[@]}"; do
+    IFS='|' read -r _ target _ <<<"${files[i]}"
+    if "${as_root[@]}" test -e "$dest$target"; then
+      "${as_root[@]}" cp -- "$dest$target" "$backup/$i"
+    fi
+  done
+  changing=1
+fi
+
+for entry in "${files[@]}"; do
+  IFS='|' read -r source target mode <<<"$entry"
+  "${as_root[@]}" install -D "${owner[@]}" -m "$mode" "$source" "$dest$target"
+done
+if ((live)); then
+  # What the unit shows the daemon must exist when it starts. A download folder
+  # is never made; the film library in your home is.
+  mkdir -p "$staging_dir"
+  [[ $movies != "$HOME"/* ]] || mkdir -p "$movies"
+  "${as_root[@]}" systemctl daemon-reload
+  # The watcher of the lock goes on as the script it started with until it is
+  # restarted, and the engine, bound to it, is restarted with it.
+  "${as_root[@]}" systemctl try-restart echo-torrent-engine-lock.service || true
+  # A running engine keeps the old restrictions until it is restarted.
+  activate=("${as_root[@]}" systemctl try-restart "$unit")
+  if ((trial && !running)); then activate=(start_apart); fi
+  # A unit that newly depends on the watcher is stopped by the reload itself,
+  # and try-restart leaves a stopped one as it is: one that ran is started.
+  again() {
+    ((!running)) || [[ $(systemctl show -p ActiveState --value "$unit") != @(inactive|deactivating) ]] ||
+      "${as_root[@]}" systemctl start "$unit"
+  }
+  if ! "${activate[@]}" || ! again || { ((changing)) && ! stays_up; }; then
+    put_back
+    die "the engine didn't start with the new system files, so nothing was kept of them"
+  fi
+  changing=0
+  end_trial
+  if ((enable)); then "${as_root[@]}" systemctl enable "$unit"; fi
+  systemctl --user daemon-reload
+  if systemctl --user cat echo-torrent-prepare.service >/dev/null 2>&1; then
+    systemctl --user enable echo-torrent-prepare.service
+    systemctl --user restart echo-torrent-prepare.service
+  else
+    die "the engine is installed, but the helper's unit wasn't found, so it isn't enabled. Run cmake --install, then this again"
+  fi
+fi
+if ((live)) && systemctl is-active --quiet "$unit"; then echo "Done."; else echo "Done. Start the engine from Echo."; fi

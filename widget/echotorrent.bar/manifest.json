@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "echotorrent.bar",
+  "name": "Echo",
+  "version": "0.1.3",
+  "author": "Echo contributors",
+  "description": "Torrent transfer status, VPN lock indicator, and quick controls for Echo",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Echo",
+    "description": "Monitor and control Echo downloads and seeding",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

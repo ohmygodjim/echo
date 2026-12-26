@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Echo
+Comment=Download and share torrents
+Comment[da]=Hent og del torrents
+Exec=echo-torrent %U
+Icon=echo-torrent
+Terminal=false
+Categories=Network;FileTransfer;P2P;
+MimeType=x-scheme-handler/magnet;application/x-bittorrent;
+StartupWMClass=echo-torrent

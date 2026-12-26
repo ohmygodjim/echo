@@ -1,0 +1,24 @@
+Echo's torrent engine, echo-torrent-engine, is the daemon of the Transmission
+BitTorrent client, built from the official release's source and not modified.
+Only the installed file's name is Echo's.
+
+  Version:  4.1.5
+  Source:   https://github.com/transmission/transmission
+  Commit:   004527f8d1e96dd853a041fa56a88f699201ed79
+  Project:  https://transmissionbt.com/
+
+Copyright 2005-2026 the Transmission authors. You may redistribute and modify
+it under the GNU GPL version 2 or version 3 (some files are MIT or BSD), and
+linking it with OpenSSL is allowed. The licence texts are beside this notice,
+with those of the libraries built into the engine under third-party/. It comes
+with no warranty.
+
+The engine is a separate program that Echo talks to over a socket; Echo's own
+code is under Echo's LICENSE. Anyone given the engine's binary must also be
+able to get its source: that commit and the submodules it records, built by
+engine/build-engine.cmake.
+
+Transmission's maintainers do not sign their current releases: the release
+commit carries GitHub's own signature, and the tag carries none. What is pinned
+here is the official repository and the commit id.
+

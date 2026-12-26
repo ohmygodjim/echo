@@ -1,0 +1,54 @@
+#!/bin/bash
+# Signs a release of Echo: an annotated tag signed with Echo's release key, then
+# checked here the way installed copies will check it. It never pushes.
+#
+#   bin/release VERSION [--key FILE]
+#
+# The key is the one installed copies trust: the public half committed in
+# share/echo-release.pub at the newest release. To change keys, commit the new
+# public half and sign that release with the old key (--key).
+#
+# Where the private key is: --key, else ECHO_RELEASE_KEY_FILE, else
+# git config echo.releaseKey.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+die() { echo "release: $*" >&2; exit 1; }
+usage="usage: bin/release VERSION [--key FILE]"
+key="${ECHO_RELEASE_KEY_FILE:-$(git config --path echo.releaseKey || true)}"
+[[ $# -ge 1 && $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$usage"
+version="$1"
+shift
+if (($#)); then
+  [[ $# == 2 && $1 == --key ]] || die "$usage"
+  key="$2"
+fi
+
+[[ -n $key ]] || die "no release key is set: use --key FILE, ECHO_RELEASE_KEY_FILE or git config echo.releaseKey FILE"
+
+[[ -z $(git status --porcelain) ]] || die "commit or remove your changes first"
+said="$(grep -ho 'setApplicationVersion("[^"]*")' src/*.cpp | sort -u)"
+[[ $said == "setApplicationVersion(\"$version\")" ]] || die "the source says another version: $said"
+tag="v$version"
+! git rev-parse -q --verify "refs/tags/$tag" >/dev/null || die "there is already a tag $tag"
+[[ -f $key ]] || die "no release key at $key"
+[[ $(stat -c %a "$key") == 600 ]] || die "$key must have mode 0600"
+
+# "type base64" of the first key line.
+public() { awk '/^(sk-)?ssh-ed25519/ { print $1 " " $2; exit }'; }
+[[ -n $(git show HEAD:share/echo-release.pub | public) ]] || die "share/echo-release.pub holds no key"
+previous="$(git for-each-ref --count=1 --sort=-v:refname --format='%(refname)' 'refs/tags/v*')"
+pinned="$(git show "${previous:-HEAD}:share/echo-release.pub" 2>/dev/null | public || true)"
+[[ -n $pinned ]] || pinned="$(git show HEAD:share/echo-release.pub | public)"
+[[ $(ssh-keygen -y -f "$key" | public) == "$pinned" ]] ||
+  die "$key isn't the key installed copies trust, so they would refuse this release"
+
+git -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen -c user.signingkey="$key" tag -s -m "Echo $version" "$tag"
+signers="$(mktemp)"
+trap 'rm -f "$signers"' EXIT
+printf 'echo-release namespaces="git" %s\n' "$pinned" >"$signers"
+if ! git -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$tag"; then
+  git tag -d "$tag" >/dev/null
+  die "the signature didn't check, so the tag was removed"
+fi
+echo "Signed and checked $tag. Nothing was pushed; when you are ready: git push origin $tag"

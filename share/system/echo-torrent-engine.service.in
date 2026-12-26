@@ -1,0 +1,107 @@
+# Echo's torrent engine: its own transmission-daemon, with its own settings,
+# never the ones in ~/.config/transmission. A system unit, because only there
+# can systemd hold a service to chosen network interfaces. Installed by
+# bin/install-system, which fills in the @…@ names.
+#
+# THE KILL SWITCH is RestrictNetworkInterfaces: the kernel drops every packet of
+# this service that isn't on the VPN's tunnel, whatever the daemon's settings
+# say. Loopback is not allowed either: everything sent to any address of this
+# machine goes over it, and trackers and web seeds named by strangers must not
+# reach your own services. The window talks to the daemon over a Unix socket, so
+# with the tunnel down the list, moves and removals still work. The names are
+# turned into interface numbers when the service starts, so a tunnel made anew
+# stays closed to it until NetworkManager restarts it (90-echo-torrent-engine).
+# Under it an nftables table does the same (engine-lock), for what this cannot:
+# systemd reads the name again at each daemon-reload, and drops its filter when
+# the service stops.
+[Unit]
+Description=Echo torrent engine (transmission-daemon)
+Documentation=man:transmission-daemon(1)
+ConditionPathExists=@HOME@/.config/echo-torrent/engine/settings.json
+# A firewall loaded after the engine could flush the lock.
+After=nftables.service
+BindsTo=echo-torrent-engine-lock.service
+After=echo-torrent-engine-lock.service
+
+[Service]
+User=@USER@
+RestrictNetworkInterfaces=surfshark0
+# The second lock, loaded before the engine runs: no lock, no engine. After it
+# has stopped, what it still had queued is thrown away.
+ExecStartPre=+/usr/lib/echo-torrent/engine-lock load
+ExecStopPost=-+/usr/lib/echo-torrent/engine-lock drop
+# Refuses unless the settings bind to the VPN's addresses. The VPN need not be
+# up. With the download drive away (or another in its place) the daemon still
+# starts, with what was on that drive paused until it is back.
+ExecStartPre=@BINARY@ engine-check
+ExecStart=@BINARY@ confine @ENGINE@ -f -g @HOME@/.config/echo-torrent/engine --log-level=warn
+# No web page of anyone's, an installed Transmission's least of all.
+Environment=TRANSMISSION_WEB_HOME=/nonexistent
+SyslogIdentifier=echo-torrent-engine
+# The RPC socket lives here, readable by this user alone.
+RuntimeDirectory=echo-torrent-engine
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=30
+# Stopping can take fifteen seconds: the daemon says goodbye to its trackers.
+TimeoutStopSec=60
+
+# Names are looked up over the tunnel too. Without this, systemd-resolved would
+# send them out for the daemon, outside the restriction above. The resolver
+# file is root's, so nothing running as you can point the daemon elsewhere.
+# Should the system's own resolv.conf be replaced while the engine runs, and so
+# show through, IPAddressDeny below still keeps the daemon from resolved's stub.
+BindReadOnlyPaths=/etc/echo-torrent/resolv.conf:@RESOLVCONF@
+
+# The daemon reads what strangers send, so it is shown next to nothing. Home,
+# /run (the session bus, your systemd, every other socket) and /tmp are empty,
+# the system is read-only, and the drives' folders that aren't needed are shut.
+# What it may reach is added below by bin/install-system, from the folders in
+# echo-torrent.json it has checked. Change them there, then run it again. The daemon
+# can't change this file, or echo-torrent.json.
+ProtectHome=tmpfs
+ProtectSystem=strict
+TemporaryFileSystem=/run:ro
+# The lock's record. Its loader is held to these mounts too; the daemon, which
+# runs as you, can't write in a folder that is root's.
+BindPaths=/run/echo-torrent-lock
+TemporaryFileSystem=/dev/shm
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+# Without this the daemon could read all of your home through /proc/<pid>/root
+# of any process of yours.
+PrivatePIDs=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# The daemon asks for the drive's free space with quotactl, which is outside
+# the usual set. Anything refused fails rather than killing the engine.
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @keyring @resources
+SystemCallFilter=quotactl
+SystemCallErrorNumber=EPERM
+# Nothing on your own networks either: private, shared and link-local addresses
+# (your LAN, Tailscale, containers, this machine's own address on the tunnel),
+# and no IPv6 at all, which the tunnel doesn't carry.
+IPAddressDeny=127.0.0.0/8 0.0.0.0/8 10.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 224.0.0.0/4 ::/0
+# Logs hold what you do, and your account may read them. Old snapshots likewise.
+InaccessiblePaths=-/var/log -/.snapshots
+# @SANDBOX@
+
+[Install]
+WantedBy=multi-user.target

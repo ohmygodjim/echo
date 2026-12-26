@@ -1,0 +1,58 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    # Echo is built against Arch's Qt, so it's tested there.
+    # ffprobe runs shut in by bubblewrap, which needs namespaces of its own.
+    container:
+      image: archlinux:latest
+      options: --privileged
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install git for the checkout
+        run: pacman -Syu --noconfirm --needed git
+
+      - uses: actions/checkout@v4
+
+      - name: Let an ordinary user make namespaces
+        # Ubuntu runners restrict them; the runner is thrown away after the job.
+        run: sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Install the build's dependencies
+        run: |
+          pacman -S --noconfirm --needed base-devel cmake dbus curl git openssl openssh python gnupg \
+            qt6-base qt6-declarative qt6-svg libevent jq ffmpeg bubblewrap nftables xdg-utils ttf-jetbrains-mono-nerd
+
+      - name: Make Omarchy's font the monospace one
+        # The container has no fonts of its own, and Qt then draws every character as a far wider box, so layout tests fail.
+        run: |
+          printf '%s\n' '<fontconfig><match target="pattern"><test name="family"><string>monospace</string></test><edit name="family" mode="assign" binding="strong"><string>JetBrainsMono Nerd Font</string></edit></match></fontconfig>' > /etc/fonts/local.conf
+          fc-match monospace | grep '"JetBrainsMono Nerd Font"'
+
+      - name: Set up a user and a locale like a desktop's
+        # Root can read any file, so tests about unreadable ones need an ordinary user, with a second group for tests that change a file's group; and the container generates no locale.
+        run: |
+          useradd -m tester
+          groupadd other
+          usermod -aG other tester
+          chown -R tester .
+          sed -i 's/^#en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
+          locale-gen
+
+      - name: Build
+        run: su tester -c bin/build
+
+      - name: Test
+        run: su tester -c 'LANG=en_US.UTF-8 dbus-run-session -- bin/test'

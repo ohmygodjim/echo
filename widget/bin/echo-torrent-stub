@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Scenario-driven stub CLI for testing the echotorrent.bar Omarchy bar widget."""
+
+import json
+import os
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+SCENARIO = os.environ.get("ECHO_APP_STUB_SCENARIO", "normal").strip() or "normal"
+STATE_FILE = os.path.join(tempfile.gettempdir(), f"echo-torrent-stub-{SCENARIO}.json")
+OPEN_LOG = os.path.join(tempfile.gettempdir(), "echo-torrent-stub-open.log")
+
+
+def default_state(scenario: str) -> dict:
+    if scenario == "empty":
+        return {
+            "engine": "ready",
+            "vpn": {"connected": True},
+            "driveMounted": True,
+            "down": 0,
+            "up": 0,
+            "active": 0,
+            "torrents": [],
+        }
+    if scenario == "preparing":
+        return {
+            "engine": "ready",
+            "vpn": {"connected": True},
+            "driveMounted": True,
+            "down": 0,
+            "up": 0,
+            "active": 1,
+            "torrents": [
+                {
+                    "hash": "876c4cb193686bb5a7a1fc0883ecd923bbed6ee1",
+                    "name": "Night of the Living Dead (1968) 2160p HDR",
+                    "state": "preparing",
+                    "progress": 0.21,
+                    "down": 0,
+                    "up": 0,
+                    "eta": 600,
+                    "prepareRate": 109051904,
+                    "prepareEta": 600,
+                    "prepareAhead": 0,
+                    "error": "",
+                }
+            ],
+        }
+    if scenario == "vpn-down":
+        return {
+            "engine": "ready",
+            "vpn": {"connected": False},
+            "driveMounted": True,
+            "down": 0,
+            "up": 0,
+            "active": 1,
+            "torrents": [
+                {
+                    "hash": "28f7fde4c0ae8badc391b5c71819ff59f8444724",
+                    "name": "The Paper Lighthouse (2019) 2160p WEB DV",
+                    "state": "paused",
+                    "progress": 0.425,
+                    "down": 0,
+                    "up": 0,
+                    "eta": -1,
+                    "error": "VPN disconnected",
+                },
+                {
+                    "hash": "c571c823aadb1f10c025227cfa322d40ffeffe72",
+                    "name": "Arch Linux 2026.12.01 x86_64 ISO",
+                    "state": "paused",
+                    "progress": 1.0,
+                    "down": 0,
+                    "up": 0,
+                    "eta": -1,
+                    "error": "VPN disconnected",
+                },
+            ],
+        }
+    if scenario == "vpn-back":
+        data = default_state("vpn-down")
+        data["vpn"] = {"connected": True, "blocked": True, "locked": False}
+        return data
+    if scenario == "drive-missing":
+        return {
+            "engine": "ready",
+            "vpn": {"connected": True},
+            "driveMounted": False,
+            "down": 0,
+            "up": 0,
+            "active": 0,
+            "torrents": [
+                {
+                    "hash": "28f7fde4c0ae8badc391b5c71819ff59f8444724",
+                    "name": "The Paper Lighthouse (2019) 2160p WEB DV",
+                    "state": "paused",
+                    "progress": 0.425,
+                    "down": 0,
+                    "up": 0,
+                    "eta": -1,
+                    "error": "Library not mounted",
+                }
+            ],
+        }
+    if scenario == "engine-stopped":
+        return {
+            "engine": "stopped",
+            "vpn": {"connected": True},
+            "driveMounted": True,
+            "down": 0,
+            "up": 0,
+            "active": 0,
+            "torrents": [],
+        }
+    if scenario == "error":
+        return {
+            "engine": "ready",
+            "vpn": {"connected": True},
+            "driveMounted": True,
+            "down": 0,
+            "up": 0,
+            "active": 0,
+            "torrents": [
+                {
+                    "hash": "0e555a84f5c3922d65277b5ee23952039c90534a",
+                    "name": "Paper Harbour S02E01 2160p WEB",
+                    "state": "error",
+                    "progress": 0.18,
+                    "down": 0,
+                    "up": 0,
+                    "eta": -1,
+                    "error": "Tracker returned unregistered torrent",
+                }
+            ],
+        }
+    # default: normal
+    return {
+        "engine": "ready",
+        "vpn": {"connected": True},
+        "driveMounted": True,
+        "down": 13002342,
+        "up": 1153433,
+        "active": 2,
+        "torrents": [
+            {
+                "hash": "28f7fde4c0ae8badc391b5c71819ff59f8444724",
+                "name": "The Paper Lighthouse (2019) 2160p WEB DV",
+                "state": "downloading",
+                "progress": 0.425,
+                "down": 11200000,
+                "up": 412000,
+                "eta": 1080,
+                "error": "",
+            },
+            {
+                "hash": "c571c823aadb1f10c025227cfa322d40ffeffe72",
+                "name": "Arch Linux 2026.12.01 x86_64 ISO",
+                "state": "seeding",
+                "progress": 1.0,
+                "down": 0,
+                "up": 741433,
+                "eta": -1,
+                "error": "",
+            },
+            {
+                "hash": "d5bf4935ff6969a12a83d57b0b155e2dc5976418",
+                "name": "Paper Harbour S01 Complete 1080p",
+                "state": "paused",
+                "progress": 0.68,
+                "down": 0,
+                "up": 0,
+                "eta": -1,
+                "error": "",
+            },
+        ],
+    }
+
+
+def recalc(data: dict) -> dict:
+    torrents = data.get("torrents", [])
+    down = sum(t.get("down", 0) for t in torrents)
+    up = sum(t.get("up", 0) for t in torrents)
+    active = sum(
+        1
+        for t in torrents
+        if t.get("state") in ("downloading", "seeding", "preparing", "checking", "queued")
+    )
+    data["down"] = down
+    data["up"] = up
+    data["active"] = active
+    return data
+
+
+def load_state() -> dict:
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            pass
+    return default_state(SCENARIO)
+
+
+def save_state(data: dict) -> None:
+    recalc(data)
+    with open(STATE_FILE, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args:
+        print("Usage: echo-torrent-stub {status --json|pause <hash>|resume <hash>|pause-all|resume-all|open}", file=sys.stderr)
+        return 1
+
+    cmd = args[0]
+    if cmd == "status":
+        data = load_state()
+        data.setdefault("driveName", "Library")
+        data["vpn"].setdefault("locked", data["vpn"].get("connected", False) and data["engine"] == "ready")
+        data["vpn"].setdefault("exposed", False)
+        print(json.dumps(data, indent=2))
+        return 0
+
+    if cmd == "pause" and len(args) >= 2:
+        target = args[1]
+        data = load_state()
+        for t in data.get("torrents", []):
+            if t.get("hash") == target:
+                t["prev_state"] = t.get("state", "downloading")
+                t["prev_down"] = t.get("down", 0)
+                t["prev_up"] = t.get("up", 0)
+                t["state"] = "paused"
+                t["down"] = 0
+                t["up"] = 0
+        save_state(data)
+        return 0
+
+    if cmd == "resume" and len(args) >= 2:
+        target = args[1]
+        data = load_state()
+        for t in data.get("torrents", []):
+            if t.get("hash") == target:
+                t["state"] = t.pop("prev_state", "seeding" if t.get("progress", 0) >= 1.0 else "downloading")
+                t["down"] = t.pop("prev_down", 11200000 if t["state"] == "downloading" else 0)
+                t["up"] = t.pop("prev_up", 412000 if t["state"] in ("downloading", "seeding") else 0)
+                t["error"] = ""
+        save_state(data)
+        return 0
+
+    if cmd == "pause-all":
+        data = load_state()
+        for t in data.get("torrents", []):
+            if t.get("state") in ("downloading", "seeding", "preparing", "checking", "queued"):
+                t["prev_state"] = t.get("state")
+                t["prev_down"] = t.get("down", 0)
+                t["prev_up"] = t.get("up", 0)
+                t["state"] = "paused"
+                t["down"] = 0
+                t["up"] = 0
+        save_state(data)
+        return 0
+
+    if cmd == "resume-all":
+        data = load_state()
+        for t in data.get("torrents", []):
+            if t.get("state") == "paused":
+                t["state"] = t.pop("prev_state", "seeding" if t.get("progress", 0) >= 1.0 else "downloading")
+                t["down"] = t.pop("prev_down", 11200000 if t["state"] == "downloading" else 0)
+                t["up"] = t.pop("prev_up", 412000 if t["state"] in ("downloading", "seeding") else 0)
+                t["error"] = ""
+        save_state(data)
+        return 0
+
+    if cmd == "open":
+        stamp = datetime.now(timezone.utc).isoformat()
+        with open(OPEN_LOG, "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} scenario={SCENARIO} open\n")
+        return 0
+
+    print(f"Unknown command: {' '.join(args)}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

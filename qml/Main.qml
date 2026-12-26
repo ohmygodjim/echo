@@ -1,0 +1,1615 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+import EchoTorrent
+import "Format.js" as Format
+import "ColorUtil.js" as ColorUtil
+
+ApplicationWindow {
+    id: win
+
+    width: 680
+    height: 520
+    minimumWidth: 520
+    minimumHeight: 380
+    visible: true
+    title: qsTr("Echo")
+    color: Theme.background
+    font.family: win.appFontFamily
+    font.pixelSize: Theme.textSize
+
+    Material.theme: Theme.light ? Material.Light : Material.Dark
+    Material.accent: Theme.accent
+    Material.background: Theme.background
+    Material.foreground: Theme.foreground
+
+    readonly property bool rightToLeft: Application.layoutDirection === Qt.RightToLeft
+
+    readonly property color surfaceColor: ColorUtil.surfaceElevated(Theme.background, Theme.foreground, Theme.light, Theme.colors.lighter_background)
+    readonly property color borderColor: ColorUtil.hairline(Theme.foreground, Theme.light)
+    readonly property color hoverColor: ColorUtil.hoverFill(Theme.background, Theme.foreground, Theme.light)
+    readonly property color selectionColor: ColorUtil.selectedFill(Theme.background, Theme.foreground, Theme.accent, Theme.light, Theme.colors.selection)
+    readonly property color mutedColor: ColorUtil.mutedOn(Theme.foreground, Theme.background, 4.6)
+    readonly property color errorColor: ColorUtil.semanticOn(Theme.colors.red !== undefined ? Theme.colors.red : Theme.accent, Theme.foreground, Theme.background, 4.6)
+    readonly property color errorTextColor: ColorUtil.textOnSolid(win.errorColor, Theme.foreground, Theme.background)
+    readonly property color successColor: ColorUtil.semanticOn(Theme.colors.green !== undefined ? Theme.colors.green : Theme.accent, Theme.foreground, Theme.background, 4.6)
+    readonly property color warningColor: ColorUtil.semanticOn(Theme.colors.yellow !== undefined ? Theme.colors.yellow : Theme.accent, Theme.foreground, Theme.background, 4.6)
+
+    // A wash is the theme's own yellow: darkened to be read as text it turns
+    // muddy on a light theme.
+    readonly property color warningWash: Theme.colors.yellow !== undefined ? Theme.colors.yellow : Theme.accent
+    // Red and yellow text also has to read on a wash of its own colour.
+    readonly property color errorOnWashColor: ColorUtil.semanticOn(win.errorColor, Theme.foreground, ColorUtil.mix(Theme.background, win.errorColor, 0.16), 4.6)
+    readonly property color warningOnWashColor: ColorUtil.semanticOn(win.warningColor, Theme.foreground, ColorUtil.mix(Theme.background, win.warningColor, 0.16), 4.6)
+
+    readonly property int rRow: Math.min(6, Theme.radius)
+    readonly property int rChip: Math.min(4, Theme.radius)
+    readonly property int rBar: Math.min(2, Theme.radius)
+    property bool searchExpanded: false
+    readonly property bool searchOpen: searchExpanded || searchField.text.length > 0
+    // The search field takes the tabs' room in all but a wide window.
+    readonly property bool showInlineTabs: win.width - (win.searchOpen ? 200 : 0) >= 620 && Theme.textSize <= 14
+    // Header, banners, rows and footer all start and end on this margin.
+    readonly property int gutter: win.width < 560 ? 16 : 24
+    // A narrow tile, or large text: the VPN badge and footer say less.
+    readonly property bool compact: win.width < Theme.textSize * 40
+    // The footer drops what it can do without.
+    readonly property bool tight: win.width < Theme.textSize * 46
+
+    // Omarchy's font, whichever it is, is what "monospace" resolves to.
+    readonly property string appFontFamily: "monospace"
+    readonly property real contentMaxWidth: 820
+
+    function motionMs(ms) {
+        return Theme.reducedMotion ? 0 : ms
+    }
+
+    // How many transfers are filling their files, which the engine does while
+    // staying Ready.
+    property int preparingCount: 0
+
+    property string selectedHash: ""
+    property bool inspectorOpen: false
+    property string toastMessage: ""
+    property bool toastOk: true
+    // "Safe to unplug" is only true while the drive isn't mounted.
+    property bool toastUnplug: false
+    // An eject can take a while, and its button is off meanwhile.
+    readonly property string pillText: toastMessage.length > 0 ? toastMessage
+        : Engine.ejecting ? qsTr("Echo is ejecting %1").arg(Engine.driveName) : ""
+    readonly property bool pillOk: toastMessage.length === 0 || toastOk
+
+    // Torrents.get() is a getter: the revision makes the binding ask again.
+    property int revision: 0
+    readonly property var selectedTorrent: win.revision >= 0 && win.selectedHash.length > 0
+                                           ? Torrents.get(win.selectedHash) : ({})
+    readonly property bool selectedFinished: win.selectedTorrent && Boolean(win.selectedTorrent.finished)
+    // Finished, with a film in it that isn't in the library yet.
+    readonly property bool selectedMovable: selectedFinished && Boolean(win.selectedTorrent.video)
+                                            && !win.selectedTorrent.filed
+    readonly property bool textInputFocused: win.activeFocusItem instanceof TextInput
+                                             || win.activeFocusItem instanceof TextEdit
+    // The tunnel is up but the engine isn't verified to be on it: no green.
+    readonly property bool vpnUnverified: Vpn.connected && Engine.state === Engine.Ready && !Vpn.locked
+    // The VPN is on again, but the engine can't use it until it is restarted.
+    readonly property bool engineCutOff: Engine.vpnBlocked && Vpn.connected && !Vpn.exposed
+    // The drive that just came back, while it is worth saying.
+    property string returnedDrive: ""
+    readonly property bool vpnDown: !Vpn.connected && !Vpn.connecting && Engine.state !== Engine.Stopped
+    readonly property bool driveMissing: !Engine.driveMounted && Engine.state !== Engine.Stopped
+    // Nothing that needs the engine can work: those actions are off.
+    readonly property bool engineDown: Engine.state === Engine.Stopped || Engine.state === Engine.Error
+    readonly property bool selectedPending: Boolean(win.selectedTorrent && win.selectedTorrent.pending)
+
+    function resumable(state) {
+        return state === "paused" || state === "queued" || state === "error"
+    }
+    readonly property bool isWideForDock: win.width >= 640
+
+    function hashAt(index) {
+        if (index < 0 || index >= shown.count)
+            return ""
+        var rowItem = list.itemAtIndex(index) as TorrentRow
+        if (rowItem && rowItem.model && rowItem.model.hash !== undefined)
+            return String(rowItem.model.hash)
+        var saved = list.currentIndex
+        list.positionViewAtIndex(index, ListView.Contain)
+        rowItem = list.itemAtIndex(index) as TorrentRow
+        if (rowItem && rowItem.model && rowItem.model.hash !== undefined)
+            return String(rowItem.model.hash)
+        list.currentIndex = saved
+        return ""
+    }
+
+    function selectIndex(index) {
+        if (shown.count === 0) {
+            win.selectedHash = ""
+            list.currentIndex = -1
+            return
+        }
+        var clamped = Math.max(0, Math.min(shown.count - 1, index))
+        list.currentIndex = clamped
+        list.positionViewAtIndex(clamped, ListView.Contain)
+        var h = win.hashAt(clamped)
+        if (h.length > 0)
+            win.selectedHash = h
+    }
+
+    // Keys act on the selection, so a row the filter hides can't stay selected.
+    function dropHiddenSelection() {
+        if (win.selectedHash.length === 0)
+            return
+        for (let i = 0; i < shown.count; i++) {
+            if (shown.data(shown.index(i, 0), Qt.UserRole) === win.selectedHash) {
+                list.currentIndex = i
+                return
+            }
+        }
+        win.selectedHash = ""
+        list.currentIndex = -1
+    }
+
+    function toggleInspector() {
+        var opening = !win.inspectorOpen
+        if (opening && win.selectedHash.length === 0 && shown.count > 0)
+            win.selectIndex(0)
+        win.inspectorOpen = opening
+    }
+
+    function showToast(ok, message, unplug) {
+        if (!message || String(message).length === 0 || (unplug === true && Engine.driveMounted))
+            return
+        win.toastUnplug = unplug === true
+        win.toastOk = ok
+        win.toastMessage = String(message)
+        toastTimer.restart()
+    }
+
+    function copyText(text) {
+        if (!text || String(text).length === 0)
+            return
+        clipboardHelper.text = String(text)
+        clipboardHelper.selectAll()
+        clipboardHelper.copy()
+        win.showToast(true, qsTr("Magnet link copied"))
+    }
+
+    Timer {
+        id: toastTimer
+        interval: 4000
+        onTriggered: win.toastMessage = ""
+    }
+
+    Timer {
+        id: returnedTimer
+        interval: 10000
+        onTriggered: win.returnedDrive = ""
+    }
+
+    TextEdit {
+        id: clipboardHelper
+        visible: false
+        width: 0
+        height: 0
+    }
+
+    TorrentFilter {
+        id: shown
+        filter: TorrentFilter.All
+        search: searchField.text
+        onFilterChanged: Qt.callLater(win.dropHiddenSelection)
+        onSearchChanged: Qt.callLater(win.dropHiddenSelection)
+        onCountChanged: Qt.callLater(win.dropHiddenSelection)
+    }
+
+    Instantiator {
+        model: Torrents
+        delegate: QtObject {
+            id: watched
+            required property var model
+            readonly property bool preparing: watched.model.state === "preparing"
+            property bool counted: false
+            function count() {
+                if (watched.preparing !== watched.counted) {
+                    watched.counted = watched.preparing
+                    win.preparingCount += watched.counted ? 1 : -1
+                }
+            }
+            onPreparingChanged: watched.count()
+            Component.onCompleted: watched.count()
+            Component.onDestruction: if (watched.counted) win.preparingCount--
+        }
+    }
+
+    Binding {
+        target: Details
+        property: "hash"
+        value: win.inspectorOpen && !win.selectedPending ? win.selectedHash : ""
+    }
+
+    Connections {
+        target: Torrents
+        function onDataChanged() {
+            win.revision++
+        }
+        function onRowsRemoved() {
+            if (win.selectedHash.length > 0 && Torrents.get(win.selectedHash).hash === undefined) {
+                win.selectedHash = ""
+                list.currentIndex = -1
+            }
+            win.revision++
+        }
+    }
+
+    Connections {
+        target: Engine
+        function onActionFinished(action: string, ok: bool, message: string) {
+            // The strip at the top already says what a film was renamed to.
+            if (action === "rename" && ok)
+                return
+            win.showToast(ok, message, action === "eject" && ok)
+        }
+        function onChanged() {
+            if (win.toastUnplug && Engine.driveMounted) {
+                win.toastUnplug = false
+                win.toastMessage = ""
+            }
+        }
+        function onDriveReturned(driveName: string) {
+            win.returnedDrive = driveName
+            returnedTimer.restart()
+        }
+    }
+
+    Connections {
+        target: Movies
+        function onMoved(hash: string, targetPath: string) {
+            win.showToast(true, qsTr("Moved to %1").arg(targetPath))
+        }
+        function onMoveFailed(hash: string, message: string) {
+            win.showToast(false, message)
+        }
+    }
+
+    // Keyboard shortcuts (disabled while typing in a text field)
+    Shortcut { sequence: "Ctrl+O"; enabled: !win.textInputFocused; onActivated: addDialog.open() }
+    Shortcut { sequence: "Ctrl+U"; enabled: !win.textInputFocused; onActivated: addDialog.open() }
+    Shortcut { sequence: "Ctrl+I"; enabled: !win.textInputFocused; onActivated: win.toggleInspector() }
+    Shortcut {
+        sequence: "Ctrl+F"
+        onActivated: {
+            win.searchExpanded = true
+            searchField.forceActiveFocus()
+        }
+    }
+    Shortcut {
+        sequence: "Up"
+        enabled: !win.textInputFocused && shown.count > 0
+        onActivated: win.selectIndex(list.currentIndex <= 0 ? 0 : list.currentIndex - 1)
+    }
+    Shortcut {
+        sequence: "Down"
+        enabled: !win.textInputFocused && shown.count > 0
+        onActivated: win.selectIndex(list.currentIndex < 0 ? 0 : Math.min(shown.count - 1, list.currentIndex + 1))
+    }
+    Shortcut {
+        sequence: "Ctrl+M"
+        enabled: !win.textInputFocused && win.selectedFinished && win.selectedHash.length > 0 && !win.driveMissing
+        onActivated: {
+            var t = win.selectedTorrent
+            moveDialog.torrentHash = win.selectedHash
+            moveDialog.torrentName = (t && t.name !== undefined) ? String(t.name) : ""
+            moveDialog.open()
+        }
+    }
+    Shortcut {
+        sequence: "Space"
+        // A button reached with Tab takes Space itself.
+        enabled: !win.textInputFocused && win.selectedHash.length > 0
+                 && !(win.activeFocusItem instanceof AbstractButton && (win.activeFocusItem as AbstractButton).visualFocus)
+        onActivated: {
+            var t = Torrents.get(win.selectedHash)
+            if (!t || t.state === undefined)
+                return
+            if (win.resumable(t.state)) {
+                if (!Engine.driveMounted)
+                    return
+                Torrents.resume(win.selectedHash)
+            } else {
+                Torrents.pause(win.selectedHash)
+            }
+        }
+    }
+    Shortcut {
+        sequence: "Delete"
+        enabled: !win.textInputFocused && win.selectedHash.length > 0
+        onActivated: {
+            var t = Torrents.get(win.selectedHash)
+            removeDialog.torrentHash = win.selectedHash
+            removeDialog.torrentName = (t && t.name !== undefined) ? String(t.name) : ""
+            removeDialog.open()
+        }
+    }
+    Shortcut {
+        sequence: "Escape"
+        onActivated: {
+            if (win.inspectorOpen)
+                win.inspectorOpen = false
+            else {
+                searchField.text = ""
+                win.searchExpanded = false
+                list.forceActiveFocus()
+            }
+        }
+    }
+
+    // Whatever runs on (a move, a removal) finishes before the app exits.
+    Shortcut { sequence: "Ctrl+Q"; onActivated: win.close() }
+    Shortcut {
+        sequences: ["?", "Shift+?"]
+        enabled: !win.textInputFocused
+        onActivated: shortcutsDialog.open()
+    }
+
+    ShortcutsDialog {
+        id: shortcutsDialog
+        objectName: "shortcuts"
+        rightToLeft: win.rightToLeft
+        surfaceColor: Theme.background
+        borderColor: win.borderColor
+        mutedColor: win.mutedColor
+    }
+
+    AddDialog {
+        id: addDialog
+        objectName: "addDialog"
+        rightToLeft: win.rightToLeft
+        surfaceColor: Theme.background
+        borderColor: win.borderColor
+        mutedColor: win.mutedColor
+    }
+
+    RemoveDialog {
+        id: removeDialog
+        objectName: "removeDialog"
+        rightToLeft: win.rightToLeft
+        surfaceColor: Theme.background
+        borderColor: win.borderColor
+        mutedColor: win.mutedColor
+        errorColor: win.errorColor
+    }
+
+    MoveToMoviesDialog {
+        id: moveDialog
+        objectName: "moveDialog"
+        rightToLeft: win.rightToLeft
+        surfaceColor: Theme.background
+        borderColor: win.borderColor
+        mutedColor: win.mutedColor
+        errorColor: win.errorColor
+        warningColor: win.warningColor
+    }
+
+    UpdatesBridge {
+        id: updatesBridge
+        objectName: "updatesBridge"
+    }
+
+    UpdatesPopover {
+        id: updatesPopover
+        objectName: "updatesPopover"
+        parent: win.contentItem
+        updates: updatesBridge
+        rightToLeft: win.rightToLeft
+        appFontFamily: win.appFontFamily
+        surfaceColor: win.surfaceColor
+        borderColor: win.borderColor
+        mutedColor: win.mutedColor
+        x: Math.max(12, Math.min(parent.width - width - 12,
+                                 (win.width - Math.min(win.width, win.contentMaxWidth)) / 2 + win.gutter))
+        y: Math.max(12, parent.height - height - 44)
+    }
+
+    Popup {
+        id: settingsPopup
+        objectName: "settings"
+        Binding on enter { when: Theme.reducedMotion; value: null }
+        Binding on exit { when: Theme.reducedMotion; value: null }
+        parent: win.contentItem
+        padding: 14
+        width: Math.min(360, win.width - 32)
+        x: Math.max(12, Math.min(parent.width - width - 12,
+                                 (win.width - Math.min(win.width, win.contentMaxWidth)) / 2 + win.gutter))
+        y: Math.max(12, parent.height - height - 44)
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+        background: Rectangle {
+            color: win.surfaceColor
+            border.color: win.borderColor
+            border.width: 1
+            radius: Math.min(8, Theme.radius)
+        }
+        contentItem: EchoSwitch {
+            objectName: "autoRename"
+            text: qsTr("Rename finished movies automatically")
+            checked: Movies.autoRename
+            onToggled: Movies.autoRename = checked
+        }
+    }
+
+    // Whole-window drop area for .torrent files or magnet links
+    DropArea {
+        id: dropArea
+        anchors.fill: parent
+        z: 100
+        onEntered: function(drag) {
+            if (drag.hasUrls || drag.hasText)
+                drag.acceptProposedAction()
+        }
+        onDropped: function(drop) {
+            if (drop.hasUrls) {
+                for (let i = 0; i < drop.urls.length; i++) {
+                    Engine.addFile(drop.urls[i])
+                }
+            } else if (drop.hasText) {
+                const txt = String(drop.text).trim()
+                if (txt.indexOf("magnet:") === 0)
+                    Engine.addMagnet(txt)
+            }
+        }
+    }
+
+    Item {
+        anchors.fill: parent
+        LayoutMirroring.enabled: win.rightToLeft
+        LayoutMirroring.childrenInherit: true
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 0
+
+            // Zone 1: Unified Quiet Header (single continuous Theme.background canvas)
+            Item {
+                z: 2
+                Layout.fillWidth: true
+                implicitHeight: Math.max(48, toolbarRow.implicitHeight + 16)
+
+                RowLayout {
+                    id: toolbarRow
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.max(0, Math.min(parent.width, win.contentMaxWidth) - 2 * win.gutter)
+                    spacing: 8
+
+                    AccentButton {
+                        id: addBtn
+                        objectName: "add"
+                        text: qsTr("+ Add")
+                        fontPixelSize: Math.max(11, Theme.textSize - 1)
+                        hPadding: 12
+                        onClicked: addDialog.open()
+                    }
+
+                    Row {
+                        spacing: 2
+
+                        EchoIconButton {
+                            objectName: "pauseAll"
+                            enabled: !win.engineDown && !win.driveMissing
+                            iconName: "pause"
+                            tip: qsTr("Pause All")
+                            onClicked: Engine.pauseAll()
+                        }
+
+                        EchoIconButton {
+                            objectName: "resumeAll"
+                            enabled: !win.engineDown && !win.driveMissing
+                            iconName: "play"
+                            tip: qsTr("Resume All")
+                            onClicked: Engine.resumeAll()
+                        }
+
+                        EchoIconButton {
+                            objectName: "releaseDrive"
+                            visible: Engine.driveRemovable
+                            enabled: !Engine.ejecting
+                            iconName: "eject"
+                            tip: qsTr("Eject %1").arg(Engine.driveName)
+                            onClicked: Engine.eject()
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.preferredWidth: 1
+                        Layout.preferredHeight: 18
+                        color: win.borderColor
+                    }
+
+                    // Responsive filters: inline quiet tabs when wide, compact EchoComboBox when narrow
+                    Row {
+                        id: tabRow
+                        visible: win.showInlineTabs
+                        spacing: 2
+
+                        Repeater {
+                            model: [
+                                { label: qsTr("All"), value: TorrentFilter.All },
+                                { label: qsTr("Active"), value: TorrentFilter.Active },
+                                { label: qsTr("Downloading"), value: TorrentFilter.Downloading },
+                                { label: qsTr("Seeding"), value: TorrentFilter.Seeding },
+                                { label: qsTr("Paused"), value: TorrentFilter.Paused }
+                            ]
+                            delegate: AbstractButton {
+                                id: fTab
+                                Accessible.name: fTab.modelData.label
+                                required property var modelData
+                                readonly property bool active: shown.filter === fTab.modelData.value
+                                implicitWidth: fLabel.implicitWidth + 12
+                                implicitHeight: Math.max(32, fLabel.implicitHeight + 12)
+                                hoverEnabled: true
+                                onClicked: shown.filter = fTab.modelData.value
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+
+                                background: Item {
+                                    FocusRing { visible: fTab.visualFocus }
+                                    Rectangle {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        anchors.leftMargin: 4
+                                        anchors.rightMargin: 4
+                                        height: 2
+                                        radius: win.rBar
+                                        color: Theme.accent
+                                        visible: fTab.active
+                                    }
+                                }
+
+                                contentItem: Label {
+                                    id: fLabel
+                                    text: fTab.modelData.label
+                                    font.pixelSize: Math.max(10, Theme.textSize - 1)
+                                    font.weight: fTab.active ? Font.DemiBold : Font.Normal
+                                    color: fTab.active || fTab.hovered ? Theme.foreground : win.mutedColor
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                            }
+                        }
+                    }
+
+                    EchoComboBox {
+                        id: filterCombo
+                        visible: !win.showInlineTabs && (!win.searchOpen || win.width >= 640)
+                        model: [qsTr("All"), qsTr("Active"), qsTr("Downloading"), qsTr("Seeding"), qsTr("Paused")]
+                        currentIndex: {
+                            if (shown.filter === TorrentFilter.Active) return 1
+                            if (shown.filter === TorrentFilter.Downloading) return 2
+                            if (shown.filter === TorrentFilter.Seeding) return 3
+                            if (shown.filter === TorrentFilter.Paused) return 4
+                            return 0
+                        }
+                        onActivated: function(idx) {
+                            var values = [
+                                TorrentFilter.All,
+                                TorrentFilter.Active,
+                                TorrentFilter.Downloading,
+                                TorrentFilter.Seeding,
+                                TorrentFilter.Paused
+                            ]
+                            shown.filter = values[idx]
+                        }
+                    }
+
+                    Item { Layout.fillWidth: true }
+
+                    // Expandable inline search
+                    EchoTextField {
+                        id: searchField
+                        visible: win.searchOpen
+                        Layout.preferredWidth: Math.min(200, Math.max(130, win.width * 0.25))
+                        Layout.minimumWidth: 90
+                        implicitHeight: Math.max(30, Theme.textSize + 16)
+                        hint: qsTr("Filter by name")
+                        font.pixelSize: Math.max(10, Theme.textSize - 1)
+                        rightPadding: searchField.text.length > 0 ? 30 : 10
+                        onAccepted: list.forceActiveFocus()
+                        onActiveFocusChanged: {
+                            if (!activeFocus && searchField.text.length === 0)
+                                win.searchExpanded = false
+                        }
+
+                        EchoIconButton {
+                            visible: searchField.text.length > 0
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            implicitWidth: 28
+                            implicitHeight: 28
+                            iconName: "close"
+                            iconSize: 12
+                            tip: qsTr("Clear Filter")
+                            onClicked: {
+                                searchField.text = ""
+                                win.searchExpanded = false
+                                list.forceActiveFocus()
+                            }
+                        }
+                    }
+
+                    EchoIconButton {
+                        visible: !win.searchOpen
+                        iconName: "search"
+                        tip: qsTr("Filter by name (Ctrl+F)")
+                        onClicked: {
+                            win.searchExpanded = true
+                            searchField.forceActiveFocus()
+                        }
+                    }
+
+                    // Sharp-rChip VPN Badge
+                    Button {
+                        id: vpnPill
+                        Accessible.name: Vpn.statusText
+                        // In a narrow tile a healthy tunnel is just its dot.
+                        readonly property bool dotOnly: win.compact && Vpn.connected
+                        topInset: 0
+                        bottomInset: 0
+                        leftInset: 0
+                        rightInset: 0
+                        implicitHeight: Math.max(28, vpnPillRow.implicitHeight + 8)
+                        implicitWidth: Math.max(28, vpnPillRow.implicitWidth + 18)
+                        padding: 0
+                        // Material sets these itself, over padding.
+                        leftPadding: 0
+                        rightPadding: 0
+                        EchoToolTip {
+                            visible: vpnPill.hovered && Vpn.statusText.length > 0
+                            text: Vpn.statusText
+                        }
+                        onClicked: {
+                            if (!Vpn.connected && !Vpn.connecting)
+                                Vpn.connectVpn()
+                        }
+                        background: Rectangle {
+                            radius: win.rChip
+                            color: Vpn.connected
+                                   ? Qt.alpha(Theme.foreground, 0.06)
+                                   : (Vpn.connecting
+                                      ? Qt.alpha(win.warningColor, 0.16)
+                                      : Qt.alpha(win.errorColor, 0.16))
+                            border.color: Vpn.connected
+                                          ? win.borderColor
+                                          : (Vpn.connecting ? win.warningColor : win.errorColor)
+                            border.width: 1
+
+                            FocusRing { visible: vpnPill.visualFocus }
+                        }
+                        contentItem: Item {
+                            Row {
+                                id: vpnPillRow
+                                anchors.centerIn: parent
+                                spacing: vpnPill.dotOnly ? 0 : 6
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: win.vpnUnverified ? "◌" : Vpn.connected ? "●" : (Vpn.connecting ? "◌" : "▲")
+                                    font.pixelSize: Math.max(9, Theme.textSize - 3)
+                                    color: win.vpnUnverified ? win.warningColor
+                                           : Vpn.connected ? win.successColor : (Vpn.connecting ? win.warningOnWashColor : win.errorOnWashColor)
+                                }
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    visible: !vpnPill.dotOnly
+                                    text: Vpn.connected
+                                          ? (Vpn.location.length > 0 ? Vpn.location : qsTr("VPN On"))
+                                          : (Vpn.connecting ? qsTr("Connecting…") : qsTr("VPN Off"))
+                                    textFormat: Text.PlainText
+                                    font.pixelSize: Math.max(10, Theme.textSize - 2)
+                                    font.weight: Vpn.connected ? Font.Normal : Font.DemiBold
+                                    color: Vpn.connected ? Theme.foreground : (Vpn.connecting ? win.warningOnWashColor : win.errorOnWashColor)
+                                    elide: Text.ElideRight
+                                    width: vpnPill.dotOnly ? 0 : Math.min(110, implicitWidth)
+                                }
+                            }
+                        }
+                    }
+
+                    // Inspector toggle
+                    EchoIconButton {
+                        id: inspectorToggleBtn
+                        iconName: "info"
+                        iconColor: win.inspectorOpen ? Theme.accent : Theme.foreground
+                        tip: qsTr("Inspector (Ctrl+I)")
+                        onClicked: win.toggleInspector()
+
+                        Rectangle {
+                            anchors.fill: parent
+                            visible: win.inspectorOpen
+                            radius: win.rChip
+                            color: Qt.alpha(Theme.accent, 0.12)
+                            border.color: Theme.accent
+                            border.width: 1
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    color: win.borderColor
+                }
+            }
+
+            // Update strip (only visible when an update state is active)
+            UpdateStrip {
+                objectName: "updateStrip"
+                updates: updatesBridge
+                maxWidth: win.contentMaxWidth
+                gutter: win.gutter
+                appFontFamily: win.appFontFamily
+                motionDuration: win.motionMs(150)
+                surfaceColor: win.surfaceColor
+                borderColor: win.borderColor
+                mutedColor: win.mutedColor
+                errorColor: win.errorColor
+                warningColor: win.warningColor
+                successColor: win.successColor
+            }
+
+            RenameStrip {
+                objectName: "renameStrip"
+                maxWidth: win.contentMaxWidth
+                gutter: win.gutter
+                surfaceColor: win.surfaceColor
+                borderColor: win.borderColor
+                mutedColor: win.mutedColor
+                onEditRequested: function(h) {
+                    win.selectedHash = h
+                    win.inspectorOpen = true
+                }
+            }
+
+            // Zone 3: Contextual Status Banners
+
+            // The loudest one: traffic may be leaving outside the VPN.
+            Rectangle {
+                objectName: "exposedBanner"
+                z: 2
+                visible: Vpn.exposed
+                Layout.fillWidth: true
+                implicitHeight: exposedRow.implicitHeight + 18
+                color: win.errorColor
+
+                RowLayout {
+                    id: exposedRow
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.max(0, Math.min(parent.width, win.contentMaxWidth) - 2 * win.gutter)
+                    spacing: 10
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: Vpn.statusText
+                        textFormat: Text.PlainText
+                        color: win.errorTextColor
+                        font.weight: Font.DemiBold
+                        wrapMode: Text.Wrap
+                    }
+
+                    Button {
+                        id: stopBtn
+                        objectName: "stopEngine"
+                        topInset: 0
+                        bottomInset: 0
+                        implicitHeight: Math.max(32, Theme.textSize + 18)
+                        leftPadding: 12
+                        rightPadding: 12
+                        onClicked: Engine.stopEngine()
+                        background: Rectangle {
+                            radius: Theme.radius
+                            color: stopBtn.hovered ? Qt.darker(Theme.background, 1.1) : Theme.background
+
+                            FocusRing {
+                                anchors.margins: -3
+                                border.color: win.errorTextColor
+                                visible: stopBtn.visualFocus
+                            }
+                        }
+                        contentItem: Label {
+                            text: qsTr("Stop Engine")
+                            color: win.errorColor
+                            font.weight: Font.DemiBold
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                z: 2
+                visible: win.vpnDown
+                Layout.fillWidth: true
+                implicitHeight: vpnBannerRow.implicitHeight + 14
+                color: Qt.alpha(win.errorColor, 0.14)
+
+                RowLayout {
+                    id: vpnBannerRow
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.max(0, Math.min(parent.width, win.contentMaxWidth) - 2 * win.gutter)
+                    spacing: 10
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: Vpn.statusText.length > 0 ? Vpn.statusText : qsTr("The VPN is off, so nothing is being sent or received")
+                        textFormat: Text.PlainText
+                        color: win.errorOnWashColor
+                        font.pixelSize: Math.max(10, Theme.textSize - 1)
+                        wrapMode: Text.Wrap
+                    }
+
+                    Button {
+                        id: connectBtn
+                        Accessible.name: qsTr("Connect Surfshark")
+                        topInset: 0
+                        bottomInset: 0
+                        implicitHeight: Math.max(32, Theme.textSize + 18)
+                        leftPadding: 12
+                        rightPadding: 12
+                        Material.roundedScale: Theme.radius
+                        onClicked: Vpn.connectVpn()
+                        background: Rectangle {
+                            radius: Theme.radius
+                            color: win.errorColor
+
+                            FocusRing {
+                                anchors.margins: -3
+                                visible: connectBtn.visualFocus
+                            }
+                        }
+                        contentItem: Label {
+                            text: qsTr("Connect Surfshark")
+                            color: win.errorTextColor
+                            font.pixelSize: Math.max(10, Theme.textSize - 1)
+                            font.weight: Font.DemiBold
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    color: Qt.alpha(win.errorColor, 0.35)
+                }
+            }
+
+            Rectangle {
+                z: 2
+                objectName: "driveMissingBanner"
+                visible: win.driveMissing
+                Layout.fillWidth: true
+                implicitHeight: driveBannerLabel.implicitHeight + 14
+                color: Qt.alpha(win.warningWash, 0.16)
+
+                Label {
+                    id: driveBannerLabel
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.max(0, Math.min(parent.width, win.contentMaxWidth) - 2 * win.gutter)
+                    verticalAlignment: Text.AlignVCenter
+                    text: qsTr("%1 isn't connected. Downloads are paused").arg(Engine.driveName)
+                    textFormat: Text.PlainText
+                    color: win.warningOnWashColor
+                    font.pixelSize: Math.max(10, Theme.textSize - 1)
+                    wrapMode: Text.Wrap
+                }
+
+                Rectangle {
+                    height: 1
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    color: Qt.alpha(win.warningWash, 0.45)
+                }
+            }
+
+            Rectangle {
+                z: 2
+                objectName: "driveReturnedBanner"
+                visible: win.returnedDrive.length > 0 && !win.driveMissing
+                Layout.fillWidth: true
+                implicitHeight: driveReturnedLabel.implicitHeight + 14
+                color: Qt.alpha(Theme.accent, 0.10)
+
+                Label {
+                    id: driveReturnedLabel
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.max(0, Math.min(parent.width, win.contentMaxWidth) - 2 * win.gutter)
+                    verticalAlignment: Text.AlignVCenter
+                    text: qsTr("%1 is back. Checking and resuming your torrents").arg(win.returnedDrive)
+                    textFormat: Text.PlainText
+                    color: Theme.foreground
+                    font.pixelSize: Math.max(10, Theme.textSize - 1)
+                    wrapMode: Text.Wrap
+                }
+
+                Rectangle {
+                    height: 1
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    color: win.borderColor
+                }
+            }
+
+            Rectangle {
+                z: 2
+                objectName: "prepareBanner"
+                visible: Engine.state === Engine.Preparing || win.preparingCount > 0
+                Layout.fillWidth: true
+                implicitHeight: prepBannerLabel.implicitHeight + 14
+                color: Qt.alpha(Theme.accent, 0.12)
+
+                Label {
+                    id: prepBannerLabel
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.max(0, Math.min(parent.width, win.contentMaxWidth) - 2 * win.gutter)
+                    verticalAlignment: Text.AlignVCenter
+                    text: Engine.driveName.length > 0
+                          ? qsTr("Setting up space on %1 once, so downloading stays smooth. You can close Echo").arg(Engine.driveName)
+                          : qsTr("Setting up drive space once, so downloading stays smooth. You can close Echo")
+                    textFormat: Text.PlainText
+                    color: Theme.foreground
+                    font.pixelSize: Math.max(10, Theme.textSize - 1)
+                    wrapMode: Text.Wrap
+                }
+
+                // As far as it can be told, else a sweep that only says "busy".
+                Rectangle {
+                    id: prepTrack
+                    visible: Engine.state === Engine.Preparing
+                    height: 3
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    color: Qt.alpha(Theme.accent, 0.25)
+                    clip: true
+
+                    Rectangle {
+                        objectName: "prepareBar"
+                        visible: Engine.prepareProgress >= 0
+                        height: parent.height
+                        width: parent.width * Format.clamp01(Engine.prepareProgress)
+                        anchors.left: parent.left
+                        color: Theme.accent
+                    }
+
+                    Rectangle {
+                        id: prepSweep
+                        visible: Engine.state === Engine.Preparing && Engine.prepareProgress < 0 && !Theme.reducedMotion
+                        height: parent.height
+                        width: parent.width * 0.25
+                        color: Theme.accent
+
+                        SequentialAnimation on x {
+                            running: prepSweep.visible && Engine.state === Engine.Preparing && win.visible
+                            loops: Animation.Infinite
+                            NumberAnimation { from: -prepSweep.width; to: prepTrack.width; duration: 1400; easing.type: Easing.InOutSine }
+                        }
+                    }
+                }
+            }
+
+            // With rows to show (the engine failed, or things wait for it),
+                // the way back is here rather than in an empty state.
+            Rectangle {
+                objectName: "downBanner"
+                z: 2
+                visible: (win.engineDown && Torrents.count > 0) || win.engineCutOff
+                Layout.fillWidth: true
+                implicitHeight: errBannerRow.implicitHeight + 14
+                color: Engine.state === Engine.Error || win.engineCutOff ? Qt.alpha(win.errorColor, 0.14) : Qt.alpha(Theme.foreground, 0.08)
+
+                RowLayout {
+                    id: errBannerRow
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.max(0, Math.min(parent.width, win.contentMaxWidth) - 2 * win.gutter)
+                    spacing: 10
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: win.engineCutOff
+                              ? Vpn.statusText
+                              : (Engine.stateText.length > 0 ? Engine.stateText : qsTr("Engine error"))
+                        textFormat: Text.PlainText
+                        color: Engine.state === Engine.Error || win.engineCutOff ? win.errorOnWashColor : Theme.foreground
+                        font.pixelSize: Math.max(10, Theme.textSize - 1)
+                        wrapMode: Text.Wrap
+                    }
+
+                    AccentButton {
+                        objectName: "startEngine"
+                        visible: !win.engineCutOff
+                        text: Engine.state === Engine.Error ? qsTr("Retry") : qsTr("Start Engine")
+                        onClicked: Engine.startEngine()
+                    }
+
+                    // Starting an engine that is cut off restarts it.
+                    AccentButton {
+                        objectName: "restartEngine"
+                        visible: win.engineCutOff
+                        text: qsTr("Restart Engine")
+                        onClicked: Engine.startEngine()
+                    }
+                }
+            }
+
+            // Zone 4: Main Content Area
+            Item {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                RowLayout {
+                    anchors.fill: parent
+                    spacing: 0
+
+                    Item {
+                        z: 1
+                        clip: true
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+
+                        // Stopped empty state
+                        ColumnLayout {
+                            visible: Engine.state === Engine.Stopped && Torrents.count === 0
+                            anchors.centerIn: parent
+                            width: Math.min(340, parent.width - 40)
+                            spacing: 12
+
+                            EchoGlyph {
+                                Layout.alignment: Qt.AlignHCenter
+                                iconSize: 48
+                                strokeColor: win.mutedColor
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: Engine.stateText.length > 0 ? Engine.stateText : qsTr("Engine stopped")
+                                textFormat: Text.PlainText
+                                font.pixelSize: Theme.textSize + 3
+                                font.weight: Font.DemiBold
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Start the torrent engine to manage your transfers.")
+                                color: win.mutedColor
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                            }
+                            AccentButton {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: qsTr("Start Engine")
+                                onClicked: Engine.startEngine()
+                            }
+                        }
+
+                        // Error empty state
+                        ColumnLayout {
+                            visible: Engine.state === Engine.Error && Torrents.count === 0
+                            anchors.centerIn: parent
+                            width: Math.min(340, parent.width - 40)
+                            spacing: 12
+
+                            EchoGlyph {
+                                Layout.alignment: Qt.AlignHCenter
+                                iconSize: 48
+                                strokeColor: win.errorColor
+                                showAlertSlash: true
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: Engine.stateText.length > 0 ? Engine.stateText : qsTr("The engine stopped unexpectedly")
+                                textFormat: Text.PlainText
+                                color: win.errorColor
+                                font.pixelSize: Theme.textSize + 2
+                                font.weight: Font.DemiBold
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                            }
+                            AccentButton {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: qsTr("Retry")
+                                onClicked: Engine.startEngine()
+                            }
+                        }
+
+                        // Nothing to show while drive space is prepared: say
+                        // so, rather than go blank or claim there is nothing.
+                        ColumnLayout {
+                            id: preparingEmpty
+                            objectName: "preparingEmpty"
+                            visible: Engine.state === Engine.Preparing && shown.count === 0
+                            anchors.centerIn: parent
+                            width: Math.min(340, parent.width - 40)
+                            spacing: 12
+
+                            EchoGlyph {
+                                Layout.alignment: Qt.AlignHCenter
+                                iconSize: 44
+                                strokeColor: win.mutedColor
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Preparing drive space")
+                                font.pixelSize: Theme.textSize + 3
+                                font.weight: Font.DemiBold
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Your transfers will be back when it's done")
+                                color: win.mutedColor
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                            }
+                            Rectangle {
+                                id: emptyTrack
+                                Layout.alignment: Qt.AlignHCenter
+                                Layout.preferredWidth: 240
+                                Layout.preferredHeight: 3
+                                color: Qt.alpha(Theme.accent, 0.25)
+                                clip: true
+
+                                Rectangle {
+                                    visible: Engine.prepareProgress >= 0
+                                    height: parent.height
+                                    width: parent.width * Format.clamp01(Engine.prepareProgress)
+                                    color: Theme.accent
+                                }
+                                // How far along isn't known: a short piece that
+                                // sweeps, never one that reads as a share done.
+                                Rectangle {
+                                    id: emptySweep
+                                    visible: Engine.prepareProgress < 0
+                                    height: parent.height
+                                    width: 60
+                                    x: (parent.width - width) / 2
+                                    color: Theme.accent
+
+                                    SequentialAnimation on x {
+                                        running: preparingEmpty.visible && emptySweep.visible && !Theme.reducedMotion && win.visible
+                                        loops: Animation.Infinite
+                                        NumberAnimation { from: -emptySweep.width; to: emptyTrack.width; duration: 1400; easing.type: Easing.InOutSine }
+                                    }
+                                }
+                            }
+                            EchoButton {
+                                Layout.alignment: Qt.AlignHCenter
+                                visible: Torrents.count > 0
+                                bordered: true
+                                text: qsTr("Show all")
+                                onClicked: {
+                                    shown.filter = TorrentFilter.All
+                                    searchField.text = ""
+                                }
+                            }
+                        }
+
+                        // Ready but no torrents
+                        ColumnLayout {
+                            visible: Torrents.count === 0 && (Engine.state === Engine.Ready || Engine.state === Engine.Starting)
+                            anchors.centerIn: parent
+                            width: Math.min(340, parent.width - 40)
+                            spacing: 12
+
+                            EchoGlyph {
+                                Layout.alignment: Qt.AlignHCenter
+                                iconSize: 48
+                                strokeColor: win.mutedColor
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                // Still starting, the list isn't known yet.
+                                text: Engine.state === Engine.Starting && Engine.stateText.length > 0
+                                      ? Engine.stateText : qsTr("No transfers")
+                                font.pixelSize: Theme.textSize + 3
+                                font.weight: Font.DemiBold
+                                horizontalAlignment: Text.AlignHCenter
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Drop a .torrent file here or paste a magnet link")
+                                color: win.mutedColor
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                            }
+                            AccentButton {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: qsTr("+ Add Torrent")
+                                onClicked: addDialog.open()
+                            }
+                        }
+
+                        // Filter matched nothing
+                        ColumnLayout {
+                            visible: Torrents.count > 0 && shown.count === 0 && Engine.state !== Engine.Preparing
+                            anchors.centerIn: parent
+                            width: Math.min(320, parent.width - 40)
+                            spacing: 10
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("No matching transfers")
+                                color: win.mutedColor
+                                font.pixelSize: Theme.textSize + 1
+                                horizontalAlignment: Text.AlignHCenter
+                            }
+                            EchoButton {
+                                Layout.alignment: Qt.AlignHCenter
+                                bordered: true
+                                text: qsTr("Clear Filter")
+                                onClicked: {
+                                    shown.filter = TorrentFilter.All
+                                    searchField.text = ""
+                                }
+                            }
+                        }
+
+                        // Main transfer list
+                        ListView {
+                            id: list
+                            objectName: "list"
+                            anchors.fill: parent
+                            topMargin: 8
+                            bottomMargin: 8
+                            spacing: 4
+                            visible: shown.count > 0
+                            clip: true
+                            model: shown
+
+                            add: Transition {
+                                NumberAnimation { property: "opacity"; from: 0; to: 1; duration: win.motionMs(160); easing.type: Easing.OutCubic }
+                            }
+                            remove: Transition {
+                                NumberAnimation { property: "opacity"; to: 0; duration: win.motionMs(160); easing.type: Easing.OutCubic }
+                            }
+
+                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                            delegate: TorrentRow {
+                                id: entry
+                                required property int index
+                                selected: win.selectedHash === entry.model.hash
+                                rightToLeft: win.rightToLeft
+                                gutter: win.gutter
+                                maxWidth: win.contentMaxWidth
+                                appFontFamily: win.appFontFamily
+                                heldBack: win.vpnDown || Engine.vpnBlocked
+                                cutOff: win.engineCutOff
+                                selectionColor: win.selectionColor
+                                hoverColor: win.hoverColor
+                                borderColor: win.borderColor
+                                motion110: win.motionMs(110)
+                                motion180: win.motionMs(180)
+
+                                onClicked: function(h) {
+                                    list.forceActiveFocus() // out of the filter
+                                    list.currentIndex = entry.index
+                                    win.selectedHash = h
+                                }
+                                onDoubleClicked: function(h) {
+                                    list.currentIndex = entry.index
+                                    win.selectedHash = h
+                                    win.inspectorOpen = true
+                                }
+                                onInspectRequested: function(h) {
+                                    list.currentIndex = entry.index
+                                    win.selectedHash = h
+                                    win.inspectorOpen = true
+                                }
+                                onMoveRequested: function(h, n) {
+                                    moveDialog.torrentHash = h
+                                    moveDialog.torrentName = n
+                                    moveDialog.open()
+                                }
+                                onRemoveRequested: function(h, n) {
+                                    removeDialog.torrentHash = h
+                                    removeDialog.torrentName = n
+                                    removeDialog.open()
+                                }
+                                onCopyMagnetRequested: function(m) {
+                                    win.copyText(m)
+                                }
+                            }
+                        }
+                    }
+
+                    // Docked Inspector (wide windows)
+                    InspectorDrawer {
+                        visible: win.inspectorOpen && win.isWideForDock
+                        Layout.preferredWidth: 320
+                        Layout.fillHeight: true
+                        selectedHash: win.selectedHash
+                        selectedFinished: win.selectedMovable
+                        selectedPending: win.selectedPending
+                        rightToLeft: win.rightToLeft
+                        surfaceColor: win.surfaceColor
+                        borderColor: win.borderColor
+                        onCloseRequested: win.inspectorOpen = false
+                    }
+                }
+
+                // Overlay Inspector (narrow windows)
+                Rectangle {
+                    visible: win.inspectorOpen && !win.isWideForDock
+                    anchors.fill: parent
+                    color: ColorUtil.scrimColor(Theme.background, Theme.foreground, Theme.colors.darker_background, Theme.light)
+                    z: 20
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: win.inspectorOpen = false
+                    }
+                }
+
+                InspectorDrawer {
+                    visible: win.inspectorOpen && !win.isWideForDock
+                    width: Math.min(330, parent.width - 40)
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.right: win.rightToLeft ? undefined : parent.right
+                    anchors.left: win.rightToLeft ? parent.left : undefined
+                    z: 21
+                    selectedHash: win.selectedHash
+                    selectedFinished: win.selectedMovable
+                        selectedPending: win.selectedPending
+                    rightToLeft: win.rightToLeft
+                    surfaceColor: Theme.background
+                    borderColor: win.borderColor
+                    onCloseRequested: win.inspectorOpen = false
+                }
+            }
+
+            // Zone 5: Quiet Footer (single continuous Theme.background canvas)
+            Item {
+                z: 2
+                Layout.fillWidth: true
+                implicitHeight: Math.max(36, statusBarRow.implicitHeight + 8)
+
+                Rectangle {
+                    height: 1
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    color: win.borderColor
+                }
+
+                RowLayout {
+                    id: statusBarRow
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.max(0, Math.min(parent.width, win.contentMaxWidth) - 2 * win.gutter)
+                    spacing: 12
+
+                    Label {
+                        objectName: "stateText"
+                        text: Engine.stateText
+                        textFormat: Text.PlainText
+                        visible: false
+                    }
+
+                    Label {
+                        visible: !win.tight
+                        text: qsTr("%Ln transfers", "", Torrents.count)
+                        font.pixelSize: Math.max(10, Theme.textSize - 2)
+                        color: win.mutedColor
+                    }
+
+                    Button {
+                        id: slowBtn
+                        objectName: "slow"
+                        Accessible.name: Engine.altSpeed ? qsTr("Slow speed limits are on") : qsTr("Turn on slow speed limits")
+                        readonly property color slowBgColor: Engine.altSpeed
+                            ? ColorUtil.mix(Theme.background, Theme.accent, 0.18)
+                            : ColorUtil.mix(Theme.background, Theme.foreground, Theme.light ? 0.05 : 0.06)
+                        topInset: 0
+                        bottomInset: 0
+                        leftInset: 0
+                        rightInset: 0
+                        flat: true
+                        enabled: !win.engineDown
+                        opacity: slowBtn.enabled ? 1 : 0.4
+                        implicitHeight: Math.max(28, Theme.textSize + 12)
+                        implicitWidth: slowLabel.implicitWidth + 18
+                        padding: 0
+                        topPadding: 0
+                        bottomPadding: 0
+                        leftPadding: 0
+                        rightPadding: 0
+                        EchoToolTip {
+                            visible: slowBtn.hovered
+                            text: Engine.altSpeed ? qsTr("Slow speed limits are on") : qsTr("Turn on slow speed limits")
+                        }
+                        onClicked: Engine.altSpeed = !Engine.altSpeed
+                        background: Rectangle {
+                            radius: win.rChip
+                            color: Engine.altSpeed
+                                   ? Qt.alpha(Theme.accent, 0.18)
+                                   : (slowBtn.hovered ? win.hoverColor : "transparent")
+                            border.color: Engine.altSpeed ? Theme.accent : win.borderColor
+                            border.width: 1
+
+                            FocusRing { visible: slowBtn.visualFocus }
+                        }
+                        contentItem: Label {
+                            id: slowLabel
+                            text: Engine.altSpeed ? qsTr("Slow on") : qsTr("Slow")
+                            font.pixelSize: Math.max(10, Theme.textSize - 2)
+                            font.weight: Engine.altSpeed ? Font.DemiBold : Font.Normal
+                            color: Engine.altSpeed || slowBtn.hovered
+                                   ? Theme.foreground
+                                   : ColorUtil.mutedOn(Theme.foreground, slowBtn.slowBgColor, 4.8)
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+
+                    Button {
+                        id: updatesBtn
+                        Accessible.name: qsTr("Updates")
+                        objectName: "updatesButton"
+                        visible: updatesBridge.available
+                        readonly property bool hasNotice: updatesBridge.state === "available"
+                                                          || updatesBridge.state === "ready"
+                                                          || updatesBridge.state === "failed"
+                        topInset: 0
+                        bottomInset: 0
+                        leftInset: 0
+                        rightInset: 0
+                        flat: true
+                        implicitHeight: Math.max(28, Theme.textSize + 12)
+                        implicitWidth: updatesBtnRow.implicitWidth + 16
+                        padding: 0
+                        topPadding: 0
+                        bottomPadding: 0
+                        leftPadding: 0
+                        rightPadding: 0
+                        onClicked: {
+                            if (updatesPopover.visible)
+                                updatesPopover.close()
+                            else
+                                updatesPopover.open()
+                        }
+                        background: Rectangle {
+                            radius: win.rChip
+                            color: updatesBtn.hovered || updatesPopover.visible ? win.hoverColor : "transparent"
+                            border.color: updatesPopover.visible ? Theme.accent : win.borderColor
+                            border.width: 1
+
+                            FocusRing { visible: updatesBtn.visualFocus }
+                        }
+                        contentItem: Item {
+                            Row {
+                                id: updatesBtnRow
+                                anchors.centerIn: parent
+                                spacing: 5
+                                Rectangle {
+                                    visible: updatesBtn.hasNotice
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 6
+                                    height: 6
+                                    radius: 3
+                                    color: updatesBridge.state === "failed" ? win.errorColor : Theme.accent
+                                }
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: qsTr("Updates")
+                                    font.pixelSize: Math.max(10, Theme.textSize - 2)
+                                    color: updatesBtn.hovered || updatesPopover.visible
+                                           ? Theme.foreground
+                                           : win.mutedColor
+                                }
+                            }
+                        }
+                    }
+
+                    EchoButton {
+                        id: settingsBtn
+                        objectName: "settingsButton"
+                        implicitHeight: Math.max(28, Theme.textSize + 12)
+                        leftPadding: 8
+                        rightPadding: 8
+                        bordered: true
+                        fontPixelSize: Math.max(10, Theme.textSize - 2)
+                        tint: settingsBtn.hovered || settingsPopup.visible ? Theme.foreground : win.mutedColor
+                        // Its word doesn't fit beside the rest in a narrow window.
+                        text: qsTr("Settings")
+                        iconName: win.tight ? "settings" : ""
+                        Accessible.name: qsTr("Settings")
+                        onClicked: settingsPopup.visible ? settingsPopup.close() : settingsPopup.open()
+                    }
+
+                    // Takes the room that's left, and gives way first.
+                    Label {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        clip: true // never over the speeds
+                        opacity: width < Theme.textSize * 5 ? 0 : 1 // "4…" says nothing
+                        // With the engine down the free space isn't known.
+                        readonly property bool known: Engine.driveName !== ""
+                                                      && (!Engine.driveMounted || Engine.freeBytes > 0 || !win.engineDown)
+                        text: !known ? ""
+                              : !Engine.driveMounted ? qsTr("%1 isn't connected").arg(Engine.driveName)
+                              : win.compact ? qsTr("%1 free").arg(Format.formatBytes(Engine.freeBytes))
+                              : qsTr("%1: %2 free").arg(Engine.driveName).arg(Format.formatBytes(Engine.freeBytes))
+                        textFormat: Text.PlainText
+                        font.pixelSize: Math.max(10, Theme.textSize - 2)
+                        color: Engine.driveMounted ? win.mutedColor : win.errorColor
+                        elide: Text.ElideRight
+                    }
+
+                    Label {
+                        id: speedsLabel
+                        objectName: "footerSpeeds"
+                        text: "↓ " + Format.formatRate(Engine.downRate) + "  ↑ " + Format.formatRate(Engine.upRate)
+                        textFormat: Text.PlainText
+                        font.family: win.appFontFamily
+                        font.pixelSize: Math.max(10, Theme.textSize - 2)
+                        color: Theme.foreground
+                    }
+                }
+            }
+        }
+
+        // Floating Toast Banner
+        Rectangle {
+            id: toastPill
+            visible: win.pillText.length > 0
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 42
+            z: 50
+            width: Math.min(parent.width - 40, toastLabel.implicitWidth + 28)
+            implicitHeight: toastLabel.implicitHeight + 14
+            radius: win.rRow
+            color: win.pillOk ? win.surfaceColor : Qt.alpha(win.errorColor, 0.94)
+            border.color: win.pillOk ? win.borderColor : win.errorColor
+            border.width: 1
+
+            Label {
+                id: toastLabel
+                objectName: "toast"
+                anchors.centerIn: parent
+                width: Math.min(parent.width - 24, implicitWidth)
+                text: win.pillText
+                textFormat: Text.PlainText
+                color: win.pillOk ? Theme.foreground : win.errorTextColor
+                font.pixelSize: Math.max(10, Theme.textSize - 1)
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignHCenter
+            }
+        }
+    }
+}

@@ -1,0 +1,74 @@
+#!/bin/sh
+# Installed by echo-torrent's bin/install-system into /etc/NetworkManager/dispatcher.d.
+# The engine's unit binds itself to the interface as it is when it starts, so a
+# tunnel that was recreated (Surfshark reconnecting) needs the engine restarted.
+# try-restart: a stopped engine stays stopped.
+#
+# The engine looks names up with the servers in /etc/echo-torrent/resolv.conf, and
+# only through the tunnel. Surfshark may change them, so they are taken from the
+# connection that just came up.
+# bin/install-system runs it too, as --resolvers FILE, on the file it is about to
+# install: the servers of a tunnel that is already up apply at once.
+if [ "$1" = "--resolvers" ]; then
+  only=$2
+else
+  [ "$1" = "surfshark0" ] || exit 0
+  [ "$2" = "up" ] || exit 0
+  only=
+fi
+
+conf=/etc/echo-torrent/resolv.conf
+# Says that the file came from here, so that bin/install-system keeps it.
+marker="# From surfshark0, by 90-echo-torrent-engine."
+
+# A public IPv4 address, plainly written. Private, loopback, link-local, shared,
+# benchmarking, multicast and reserved ones are no resolver of the VPN's.
+public() {
+  printf '%s\n' "$1" | LC_ALL=C grep -qxE '((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])' || return 1
+  case "$1" in
+    0.* | 10.* | 127.* | 169.254.* | 192.168.* | 192.0.0.*) return 1 ;;
+    172.1[6-9].* | 172.2[0-9].* | 172.3[01].*) return 1 ;;
+    100.6[4-9].* | 100.[7-9][0-9].* | 100.1[01][0-9].* | 100.12[0-7].*) return 1 ;;
+    198.1[89].* | 22[4-9].* | 2[345][0-9].*) return 1 ;;
+  esac
+}
+
+# The new servers first, then what was there, up to the three libc reads. With
+# nothing usable from the connection the file stays as it is.
+resolvers() {
+  [ -f "$conf" ] || return 0
+  given="$(timeout 10 nmcli -g IP4.DNS device show surfshark0 2>/dev/null)" || return 0
+  set -f
+  chosen="" count=0
+  for address in $(printf '%s\n' "$given" | tr '|,' '  '); do
+    public "$address" || continue
+    case " $chosen " in *" $address "*) continue ;; esac
+    [ "$count" -lt 3 ] || break
+    chosen="$chosen $address" count=$((count + 1))
+  done
+  [ -n "$chosen" ] || return 0
+  for address in $(sed -n 's/^nameserver //p' "$conf"); do
+    public "$address" || continue
+    case " $chosen " in *" $address "*) continue ;; esac
+    [ "$count" -lt 3 ] || break
+    chosen="$chosen $address" count=$((count + 1))
+  done
+  tmp="$(mktemp "$conf.XXXXXX")" || return 0
+  {
+    echo "$marker"
+    for address in $chosen; do echo "nameserver $address"; done
+    echo "options edns0 timeout:3 attempts:2"
+  } >"$tmp"
+  if cmp -s "$tmp" "$conf" || ! chmod 0644 "$tmp" || ! cp -p "$conf" "$conf.previous" || ! mv -f "$tmp" "$conf"; then
+    rm -f "$tmp"
+  fi
+}
+if [ -n "$only" ]; then
+  conf=$only
+  resolvers
+  rm -f "$conf.previous"
+  exit 0
+fi
+resolvers
+
+exec systemctl --no-block try-restart echo-torrent-engine.service

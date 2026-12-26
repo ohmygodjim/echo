@@ -1,0 +1,61 @@
+#!/bin/bash
+# Stands in for systemctl inside upgrade.sh's mount namespace: the engine's unit
+# is the test's own, started from the unit file the installer wrote there. Its
+# /run/echo-torrent-engine is the test unit's own folder, never the installed one's.
+T=@T@ UNIT=@UNIT@ NS=@NS@ H=@T@/home
+real() { if [[ $EUID == 0 ]]; then "$T/systemctl.real" "$@"; else sudo -n "$T/systemctl.real" "$@"; fi; }
+echo "$EUID $*" >>"$T/systemctl.log"
+user=0 value=0 quiet=0 prop="" args=()
+while (($#)); do
+  case "$1" in
+    --user) user=1 ;;
+    --value) value=1 ;;
+    --quiet) quiet=1 ;;
+    --no-ask-password|--no-block) ;;
+    -p) prop="$2"; shift ;;
+    *) args+=("$1") ;;
+  esac
+  shift
+done
+verb="${args[0]:-}" unit="${args[1]:-}"
+if ((user)); then
+  case "$verb" in cat) [[ -e $H/.local/share/systemd/user/$unit ]] ;; *) exit 0 ;; esac
+  exit
+fi
+[[ $verb == daemon-reload || $verb == enable ]] && exit 0
+[[ $unit == echo-torrent-engine.service ]] || { echo "shim: refused $verb $unit" >&2; exit 1; }
+[[ $EUID == 0 ]] || { [[ $verb =~ ^(start|stop|restart|try-restart)$ ]] && exec sudo -n /usr/bin/systemctl "$verb" "$unit"; }
+launch() {
+  real stop "$UNIT" 2>/dev/null; real reset-failed "$UNIT" 2>/dev/null
+  local file=/etc/systemd/system/echo-torrent-engine.service line args=() exec=""
+  [[ -e $file ]] || return 5
+  rm -rf "$T/seen"; mkdir -p "$T/seen"; cp /etc/echo-torrent/resolv.conf /etc/echo-torrent/folders.json "$T/seen/"
+  chmod 755 "$T/seen"
+  while IFS= read -r line; do
+    case "$line" in
+      ExecStart=*) exec="${line#ExecStart=}" ;;
+      User=*) args+=(-p "$line" -p "Environment=HOME=$H") ;;
+      RuntimeDirectory=*) args+=(-p "RuntimeDirectory=$UNIT" -p "BindPaths=/run/$UNIT:/run/echo-torrent-engine") ;;
+      BindReadOnlyPaths=/etc/echo-torrent/resolv.conf*) args+=(-p "${line/=\/etc\/echo-torrent/=$T\/seen}") ;;
+      *) args+=(-p "$line") ;;
+    esac
+  done < <(sed -n '/^\[Service\]/,/^\[Install\]/p' "$file" | grep -E '^[A-Za-z]+=')
+  args+=(-p "BindReadOnlyPaths=$T/seen/folders.json:/etc/echo-torrent/folders.json")
+  # A drop-in's command takes the unit's place, as with systemd.
+  local over
+  over="$(cat /run/systemd/system/echo-torrent-engine.service.d/*.conf 2>/dev/null | sed -n 's/^ExecStart=\(..*\)/\1/p' | tail -n1)"
+  [[ -z $over ]] || exec="$over"
+  echo "launched: $exec" >>"$T/systemctl.log"
+  # shellcheck disable=SC2086
+  systemd-run --quiet --collect --unit="$UNIT" -p "NetworkNamespacePath=/run/netns/$NS" "${args[@]}" -- $exec
+}
+case "$verb" in
+  start) real is-active --quiet "$UNIT" || launch ;;
+  restart) launch ;;
+  try-restart) ! real is-active --quiet "$UNIT" || launch ;;
+  stop) real stop "$UNIT" ;;
+  reset-failed) real reset-failed "$UNIT" 2>/dev/null; exit 0 ;;
+  is-active|is-failed) if ((quiet)); then real "$verb" --quiet "$UNIT"; else real "$verb" "$UNIT"; fi ;;
+  show) if ((value)); then real show -p "$prop" --value "$UNIT"; else real show -p "$prop" "$UNIT"; fi ;;
+  *) echo "shim: unknown $verb" >&2; exit 1 ;;
+esac

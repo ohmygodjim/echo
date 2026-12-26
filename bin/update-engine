@@ -1,0 +1,150 @@
+#!/usr/bin/env -S python3 -I
+"""Looks for a newer official Transmission release than Echo's engine is pinned
+to, and on request moves the pin to it, rebuilds and runs the tests. Nothing is
+ever changed unless asked.
+
+  bin/update-engine [--check] [--json]  show it; exit 10 if there is a newer one
+  bin/update-engine --apply             move the pin, rebuild, test; on any
+                                        failure the old pin is put back
+  bin/update-engine --rebuild           build the pinned engine again, after a
+                                        system upgrade
+
+Security fixes for the engine don't arrive through pacman any more, so look now
+and then; the app does the same for an installed copy.
+"""
+import json, os, re, subprocess, sys, tempfile, urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+PIN = os.path.join(ROOT, "engine", "version.cmake")
+NOTICE = os.path.join(ROOT, "engine", "NOTICE")
+ENGINE = os.path.join(ROOT, "build", "engine", "echo-torrent-engine")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "echo-torrent", "engine-src")
+REPO = "transmission/transmission"
+FETCHER = os.path.join(ROOT, "engine", "fetch-source.py")
+STABLE = re.compile(r"\A(\d+)\.(\d+)\.(\d+)\Z")
+
+
+def die(message):
+    print("update-engine: " + message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def fetch(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "update-check"})
+    with urllib.request.urlopen(request, timeout=120) as reply:
+        return reply.read()
+
+
+def number(version):
+    return tuple(int(part) for part in version.split("."))
+
+
+def pinned():
+    with open(PIN) as handle:
+        text = handle.read()
+    return {key: re.search(r'set\(ENGINE_%s "([^"]+)"\)' % key.upper(), text).group(1)
+            for key in ("version", "commit")}
+
+
+def newest():
+    releases = json.loads(fetch("https://api.github.com/repos/%s/releases?per_page=30" % REPO))
+    stable = [r for r in releases if not r["draft"] and not r["prerelease"] and STABLE.match(r["tag_name"])]
+    if not stable:
+        die("no stable release in the answer")
+    return max(stable, key=lambda r: number(r["tag_name"])), stable
+
+
+def security(releases, current):
+    words = re.compile(r"CVE-\d{4}-|GHSA-\w{4}-|security (release|and bugfix release|fix|vulnerab)|^#+ *security\b",
+                       re.I | re.M)
+    return any(words.search(r.get("body") or "") for r in releases if number(r["tag_name"]) > number(current))
+
+
+def check(as_json):
+    current = pinned()["version"]
+    latest, stable = newest()
+    newer = number(latest["tag_name"]) > number(current)
+    found = {"current": current, "latest": latest["tag_name"], "newer": newer,
+             "security": newer and security(stable, current), "published": latest["published_at"],
+             "notesUrl": "https://github.com/%s/releases/tag/%s" % (REPO, latest["tag_name"])}
+    if as_json:
+        print(json.dumps(found))
+    elif newer:
+        print("Engine %s is pinned; %s is out (%s)%s.\n  %s\nbin/update-engine --apply builds and tests it."
+              % (current, found["latest"], found["published"][:10],
+                 ", with security fixes" if found["security"] else "", found["notesUrl"]))
+    else:
+        print("Engine %s is the newest stable release." % current)
+    return 10 if newer else 0
+
+
+def fetch_source(*arguments):
+    """Runs engine/fetch-source.py, which the app's updater uses too."""
+    ran = subprocess.run([sys.executable, "-I", FETCHER] + list(arguments), capture_output=True, text=True,
+                         stdin=subprocess.DEVNULL, timeout=1800)
+    if ran.returncode != 0:
+        die(ran.stderr.strip() + "; nothing changed")
+    return ran.stdout.strip()
+
+
+def apply():
+    old = pinned()
+    latest, _ = newest()
+    version = latest["tag_name"]
+    if number(version) <= number(old["version"]):
+        print("Engine %s is the newest stable release; nothing to do." % old["version"])
+        return 0
+    print("Fetching and checking %s..." % version)
+    commit = fetch_source("--resolve", version)
+    with tempfile.TemporaryDirectory(prefix="echo-torrent-update.") as folder:
+        who = fetch_source("--release", version, "--commit", commit, "--cache", CACHE, "--dest",
+                           os.path.join(folder, "source"))
+    print("From the official repository, commit %s. %s" % (commit, (
+        "Signed by a Transmission maintainer." if who == "maintainer" else
+        "Transmission's maintainers didn't sign it: the commit carries GitHub's signature only.")))
+
+    saved = {path: open(path).read() for path in (PIN, NOTICE)}
+    text = saved[PIN]
+    for key, value in (("VERSION", version), ("COMMIT", commit)):
+        text = re.sub(r'(set\(ENGINE_%s ")[^"]+' % key, r"\g<1>" + value, text)
+    try:
+        with open(PIN, "w") as out:
+            out.write(text)
+        with open(NOTICE, "w") as out:
+            out.write(saved[NOTICE].replace(old["version"], version).replace(old["commit"], commit))
+        print("Building and testing %s..." % version)
+        if os.path.exists(ENGINE):
+            os.remove(ENGINE)
+        # The build checks out that commit again, from what was just fetched.
+        subprocess.run([os.path.join(ROOT, "bin", "test")], check=True, stdin=subprocess.DEVNULL, timeout=3600)
+    except (subprocess.SubprocessError, OSError, KeyboardInterrupt):
+        for path, content in saved.items():
+            with open(path, "w") as out:
+                out.write(content)
+        die("%s didn't build or pass the tests; the pin is back at %s" % (version, old["version"]))
+    print("The pin is now %s. Install it with cmake --install, then restart the engine; nothing was committed."
+          % version)
+    return 0
+
+
+def rebuild():
+    if os.path.exists(ENGINE):
+        os.remove(ENGINE)
+    return subprocess.run([os.path.join(ROOT, "bin", "build")], stdin=subprocess.DEVNULL, timeout=3600).returncode
+
+
+def main(arguments):
+    try:
+        if arguments == ["--apply"]:
+            return apply()
+        if arguments == ["--rebuild"]:
+            return rebuild()
+        if set(arguments) <= {"--check", "--json"}:
+            return check("--json" in arguments)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as problem:
+        die("couldn't look: %s" % problem)
+    print(__doc__, file=sys.stderr)
+    return 1
+
+
+raise SystemExit(main(sys.argv[1:]))

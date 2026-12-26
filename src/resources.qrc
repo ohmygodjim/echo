@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="echo-torrent.svg">../share/echo-torrent.svg</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+    </qresource>
+</RCC>
