@@ -57,6 +57,12 @@ bool hold(const RpcOptions &options) {
     const Prepare::State state = Prepare::Store(options.configDir).read();
     QHash<QString, QString> checked;
     // The mount point a folder needs and doesn't have, or nothing.
+    // Where the unit binds folders in one by one, the drive itself isn't to be
+    // seen: the folder bound from it tells instead.
+    QStringList bound;
+    if (QFile list(options.allowedFile); options.foldersBound && list.open(QIODevice::ReadOnly))
+        for (const QJsonValue &root : QJsonDocument::fromJson(list.read(1 << 20)).object().value("writable").toArray())
+            bound << root.toString();
     const auto away = [&](const QString &folder) {
         QString mount;
         for (const QString &known : {options.downloadMount, options.moviesMount})
@@ -67,7 +73,11 @@ bool hold(const RpcOptions &options) {
         if (mount.isEmpty())
             return QString();
         if (!checked.contains(mount)) {
-            const Drive::Mount drive = Drive::at(mount, options.mountTable);
+            QString seen = mount;
+            for (const QString &root : std::as_const(bound))
+                if (folder == root || folder.startsWith(root + "/"))
+                    seen = root;
+            const Drive::Mount drive = Drive::at(seen, options.mountTable);
             const QString uuid = state.known.value(mount);
             checked.insert(mount, drive.usable && (uuid.isEmpty() || uuid == drive.uuid) ? QString() : mount);
         }

@@ -8,6 +8,10 @@
 //   binary, swap it in with a rename, and put the old one back if it won't run.
 // - The engine's source comes from the official repository at one commit,
 //   through engine/fetch-source.py, which bin/update-engine uses too.
+// - A packaged copy (built with ECHO_TORRENT_PACKAGE_UPDATE) installs nothing,
+//   ever: that is the package manager's. It only says that there is a newer
+//   version, and how to get it. "Finish update" then installs the system files
+//   the package brought, or restarts an engine the upgrade left behind.
 //
 // Everything that reaches outside is a std::function in Options, so tests put
 // fakes there. The QML singleton Updates is at the end.
@@ -118,6 +122,12 @@ struct Options {
     // Empty if the new engine does what it must, else why not.
     std::function<QString(const QString &binary, const QString &version)> tryEngine;
 
+    // The package manager's command that updates a packaged copy, compiled in;
+    // empty for a copy built from source, which updates itself.
+    QString packageUpdate;
+    QString socketFile;    // the engine's socket, made anew at each of its starts
+    uint packageOwner = 0; // who a package's files belong to
+
     int waitMs = 10000;       // between looks at a running fill or move
     int longestWaitMs = 24 * 3600 * 1000;
     int answerMs = 30000;     // for a started engine to show the same torrents
@@ -161,6 +171,17 @@ Found check(const Options &options);
 // What identifies the system files in dir; empty if it holds none. The same
 // sum bin/install-system records.
 QString systemRevision(const QString &dir);
+// In a packaged copy, how to get item: nothing here installs it.
+QString howToUpdate(const Options &options, const Item &item);
+// A packaged copy whose engine has run since before its files were replaced.
+bool engineStale(const Options &options);
+// Something is left for "Finish update": old system files, shut folders, or a
+// stale engine.
+bool unfinished(const Options &options);
+// Empty if the system files a package brought are its owner's alone to write,
+// else why they aren't run.
+QString packagedSystemFiles(const Options &options);
+
 // The installed system files are not the ones this Echo goes with, or were
 // written for other folders than Echo now uses.
 bool systemOld(const Options &options);
@@ -237,6 +258,8 @@ class Updates : public QObject {
     // The last look at the engine's releases got its answer.
     Q_PROPERTY(bool checked READ checked NOTIFY changed)
     Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY changed)
+    // A copy a package manager owns: nothing is installed from here.
+    Q_PROPERTY(bool packaged READ packaged CONSTANT)
 
 public:
     // Ready: built and waiting for a job to finish, or installed and waiting
@@ -261,6 +284,7 @@ public:
     bool echoSetUp() const { return m_echoSetUp; }
     bool checked() const { return m_checked; }
     bool enabled() const { return m_enabled; }
+    bool packaged() const { return !m_options.packageUpdate.isEmpty(); }
     void setEnabled(bool enabled);
     static QString stateName(State state);
 

@@ -12,7 +12,10 @@ class FakeBackend : public Backend {
 public:
     // empty, normal, preparing, vpn-down, drive-missing, engine-stopped, error,
     // exposed, pending, many, filling, drive-returns,
-    // vpn-back, renamed, rename-offer
+    // vpn-back, renamed, rename-offer, and for 1.0: first-run-one,
+    // first-run-many, first-run-none, vpn-nord, vpn-unmanaged, vpn-pending,
+    // vpn-applying, vpn-mismatch, vpn-notraffic, vpn-failed, vpn-cancelled,
+    // only-meshnet, only-tailscale, folders-pending, ssd-minimal
     static QStringList scenarios();
 
     explicit FakeBackend(const QString &scenario, QObject *parent = nullptr);
@@ -34,6 +37,17 @@ public:
     void setFilePriority(const QString &hash, int index, int priority) override;
     void setOption(const QString &hash, const QString &key, const QVariant &value) override;
     void connectVpn() override;
+    void detectVpns() override;
+    void selectInterface(const QString &interface) override;
+    void applyLock() override;
+    void setDownloadDir(const QString &path) override;
+    void setFilmsEnabled(bool on) override;
+    void setFilmsDir(const QString &path) override;
+    void browseDownloadDir() override;
+    void browseFilmsDir() override;
+    void runSetup(const QString &interface, const QString &provider, const QString &downloadDir, bool filmsEnabled,
+                  const QString &filmsDir) override;
+    void applyFolders() override;
     MovieSuggestion suggestMovie(const QString &hash, const QString &folderName) const override;
     void moveMovie(const QString &hash, const QString &folderName) override;
     void renameTorrent(const QString &hash, const QString &name) override;
@@ -47,6 +61,14 @@ public:
 private:
     void load();
     void publishRenames();
+    void loadVpn();
+    void publishVpn();
+    void publishSetup();
+    const Tunnel *tunnel(const QString &interface) const;
+    // Points canConnect, connected and the names at one detected tunnel.
+    void follow(const QString &interface);
+    void lockTo(const QString &interface);
+    void changeFolders();
     void publish();
     void publishEngine();
     void publishDetails();
@@ -64,6 +86,7 @@ private:
     QString m_scenario;
     EngineStatus m_engine;
     VpnStatus m_vpn;
+    SetupStatus m_setup;
     QList<TorrentData> m_torrents;
     QHash<QString, DetailsData> m_details;
     QStringList m_moved;

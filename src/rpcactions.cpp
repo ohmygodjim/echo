@@ -117,6 +117,8 @@ void restoreNames(const QStringList &roots, const QString &folder, const QString
 } // namespace
 
 void RpcBackend::finish(const QString &action, bool ok, const QString &message) {
+    if (action == "startEngine" && std::exchange(m_applyWaits, false))
+        emit applyFinished(ok, message);
     emit actionFinished(action, ok, message);
     refresh();
 }
@@ -386,17 +388,25 @@ void RpcBackend::hold(const Pending &torrent) {
     m_pending[at].held = true;
     publishTorrents();
     sent();
+    // It never left, so a removal asked for meanwhile has nothing to wait for.
+    if (m_toRemove.contains(torrent.key))
+        remove(torrent.key, m_toRemove.take(torrent.key));
 }
 
-void RpcBackend::added(const Pending &torrent, bool ok, const QString &message) {
+void RpcBackend::added(const Pending &torrent, bool ok, const QString &message, const QString &engineHash) {
     const qsizetype at = pendingIndex(torrent.key);
     if (at >= 0) {
         // With no window to tell, a refusal is kept and shown in the list.
         const bool keep = !ok && m_courier;
         if (keep)
             m_pending[at].error = message;
+        Pending taken = m_pending[at];
+        if (taken.hash.isEmpty() && engineHash.size() == 40) {
+            taken.hash = engineHash;
+            m_sentAs.insert(taken.key, engineHash);
+        }
         if (ok)
-            arriving(m_pending[at]);
+            arriving(taken);
         const Pending done = m_pending[at];
         if (!keep)
             m_pending.removeAt(at);
@@ -420,6 +430,34 @@ void RpcBackend::added(const Pending &torrent, bool ok, const QString &message) 
     }
     finish("add", ok, message);
     sent();
+    if (!m_toRemove.contains(torrent.key))
+        return;
+    const bool trash = m_toRemove.take(torrent.key);
+    if (ok) {
+        // Taken: now it can be removed from the engine.
+        const QString hash = m_sentAs.value(torrent.key, torrent.hash);
+        if (hash.isEmpty())
+            return finish("remove", false, tr("It can be removed once it shows in the list"));
+        return remove(hash, trash);
+    }
+    // Refused, so only what was kept of it is left to forget.
+    if (pendingIndex(torrent.key) >= 0)
+        return remove(torrent.key, trash);
+    finish("remove", true, tr("Removed %1").arg(torrent.name));
+}
+
+void RpcBackend::retryRemovals() {
+    const QStringList wanted = m_toRemove.keys();
+    for (const QString &key : wanted) {
+        const qsizetype at = pendingIndex(key);
+        if (at >= 0 ? !m_pending[at].sending : listed(key)) {
+            remove(key, m_toRemove.take(key));
+        } else if (at < 0 && key.startsWith("pending-")) {
+            // The helper sent it, and there is no telling which one it became.
+            m_toRemove.remove(key);
+            finish("remove", false, tr("It can be removed once it shows in the list"));
+        }
+    }
 }
 
 bool RpcBackend::notAddedYet(const QString &action, const QString &hash) {
@@ -508,8 +546,10 @@ void RpcBackend::add(const Pending &torrent) {
                             return added(torrent, torrent.restored, torrent.restored
                                              ? tr("Added %1").arg(name)
                                              : tr("That torrent is already in the list"));
-                        const QString given = plain(reply.result.value("torrent_added").toObject().value("name").toString());
-                        return added(torrent, true, tr("Added %1").arg(given.isEmpty() ? name : given));
+                        const QJsonObject taken = reply.result.value("torrent_added").toObject();
+                        const QString given = plain(taken.value("name").toString());
+                        return added(torrent, true, tr("Added %1").arg(given.isEmpty() ? name : given),
+                                     taken.value("hash_string").toString().toLower());
                     }
                     if (reply.kind == RpcReply::Unreachable) {
                         unqueue();
@@ -594,16 +634,25 @@ void RpcBackend::waitStep(const std::shared_ptr<Wait> &wait) {
 
 // ---- Removing ---------------------------------------------------------------
 
-void RpcBackend::remove(const QString &hash, bool trash) {
+void RpcBackend::remove(const QString &wanted, bool trash) {
+    // A stand-in key whose torrent the engine has since taken.
+    const QString hash = m_sentAs.value(wanted, wanted);
+    m_announce.remove(hash);
     // One still waiting is only forgotten: there are no files yet.
     if (const qsizetype at = pendingIndex(hash); at >= 0 && !listed(hash)) {
         const auto claim = m_sendClaim || m_options.configDir.isEmpty() ? m_sendClaim
                                                                         : PendingList::claim(m_options.configDir);
-        if (m_pending[at].sending || (!claim && !m_options.configDir.isEmpty()))
-            return finish("remove", false, tr("Something is already being done with this torrent"));
+        // On its way, here or in the helper: removed as soon as that is over.
+        if (m_pending[at].sending || (!claim && !m_options.configDir.isEmpty())) {
+            if (m_toRemove.contains(hash))
+                return finish("remove", false, tr("Something is already being done with this torrent"));
+            m_toRemove.insert(hash, trash);
+            return;
+        }
         // Read now that nobody else can send: the helper may just have. Then
         // it is the engine's, and is removed from there, files and all.
         loadPending();
+        m_announce.remove(hash); // going, so nothing to say about it
         if (const qsizetype still = pendingIndex(hash); still >= 0) {
             const Pending gone = m_pending.takeAt(still);
             if (!m_options.configDir.isEmpty())
@@ -882,6 +931,8 @@ void RpcBackend::moveMovie(const QString &hash, const QString &folderName) {
         emit movieMoved(hash, false, {}, message);
         finish("move", false, message);
     };
+    if (m_options.filmsOff)
+        return fail(tr("Films are switched off in Settings"));
     if (m_state == Engine::Stopped || (m_state == Engine::Error && m_pid <= 0))
         return fail(tr("The engine isn't running"));
     if (m_busy.contains(hash))
@@ -1270,15 +1321,39 @@ void RpcBackend::awaitStopped(int attempts) {
     });
 }
 
+void RpcBackend::detectVpns() {
+    m_vpn.refresh();
+    m_vpn.detect();
+    publishVpn();
+}
+
+void RpcBackend::selectInterface(const QString &interface) {
+    m_selectedInterface = interface == m_lock.interface ? QString() : interface;
+    publishVpn();
+}
+
+QString RpcBackend::validateInterface(const QString &interface) const {
+    const QString problem = RootSide::interfaceProblem(interface);
+    // What it is instead, where that can be said.
+    const VpnDetect::Link *link = m_vpn.snapshot().find(interface);
+    if (!problem.isEmpty() && link && VpnDetect::tunnelKind(*link).isEmpty())
+        return VpnDetect::problemText(VpnDetect::problem(*link, m_vpn.snapshot()));
+    return problem;
+}
+
 void RpcBackend::connectVpn() {
-    if (m_options.vpnConnectCommand.isEmpty())
+    const QString target = connectTarget(m_selectedInterface.isEmpty()
+                                             ? VpnDetect::preselect(m_vpn.candidates())
+                                             : m_selectedInterface);
+    const Providers::Command command = m_vpn.command(target);
+    if (!command.isValid())
         return finish("connectVpn", false,
                       tr("No VPN connect command is set. Connect your VPN yourself, or set vpnConnectCommand in "
                          "echo-torrent.json"));
-    m_vpn.connectVpn([this](bool ok, const QString &detail) {
-        finish("connectVpn", ok, ok ? tr("VPN connected")
-                   : detail.isEmpty() ? tr("Couldn't connect the VPN")
-                                      : tr("Couldn't connect the VPN: %1").arg(plain(detail)));
+    m_connectError.clear();
+    m_vpn.connectVpn(command, [this](bool ok, const QString &problem) {
+        m_connectError = ok ? QString() : plain(problem);
+        finish("connectVpn", ok, ok ? tr("VPN connected") : m_connectError);
     });
     publishVpn();
 }

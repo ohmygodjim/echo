@@ -20,7 +20,7 @@ Documentation=man:transmission-daemon(1)
 ConditionPathExists=@HOME@/.config/echo-torrent/engine/settings.json
 # A firewall loaded after the engine could flush the lock.
 After=nftables.service
-BindsTo=echo-torrent-engine-lock.service
+Requires=echo-torrent-engine-lock.service
 After=echo-torrent-engine-lock.service
 
 [Service]
@@ -62,9 +62,6 @@ BindReadOnlyPaths=/etc/echo-torrent/resolv.conf:@RESOLVCONF@
 ProtectHome=tmpfs
 ProtectSystem=strict
 TemporaryFileSystem=/run:ro
-# The lock's record. Its loader is held to these mounts too; the daemon, which
-# runs as you, can't write in a folder that is root's.
-BindPaths=/run/echo-torrent-lock
 TemporaryFileSystem=/dev/shm
 PrivateTmp=yes
 PrivateDevices=yes
@@ -98,7 +95,7 @@ SystemCallErrorNumber=EPERM
 # Nothing on your own networks either: private, shared and link-local addresses
 # (your LAN, Tailscale, containers, this machine's own address on the tunnel),
 # and no IPv6 at all, which the tunnel doesn't carry.
-IPAddressDeny=127.0.0.0/8 0.0.0.0/8 10.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 224.0.0.0/4 ::/0
+IPAddressDeny=127.0.0.0/8 0.0.0.0/8 10.14.0.2/32 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 224.0.0.0/4 ::/0
 # Logs hold what you do, and your account may read them. Old snapshots likewise.
 InaccessiblePaths=-/var/log -/.snapshots
 # @SANDBOX@

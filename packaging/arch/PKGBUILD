@@ -1,0 +1,77 @@
+# Maintainer: ohmygodjim
+
+pkgname=echo-torrent
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Torrent app and bar widget with its own Transmission engine, locked to your VPN'
+arch=('x86_64')
+url='https://github.com/ohmygodjim/echo'
+# Echo is MIT. The engine is Transmission, built here from its release.
+license=('MIT' 'GPL-2.0-only OR GPL-3.0-only')
+depends=('bubblewrap' 'curl' 'diffutils' 'git' 'glibc' 'hicolor-icon-theme' 'iproute2' 'jq' 'libevent>=2.1.13'
+         'libgcc' 'libstdc++' 'nftables' 'openssl' 'polkit' 'python' 'qt6-base' 'qt6-declarative'
+         'qt6-svg' 'sudo' 'systemd>=257' 'udisks2' 'wireguard-tools' 'xdg-utils')
+makedepends=('cmake' 'git' 'openssh' 'pkgconf')
+optdepends=('ffmpeg: resolution and Dolby Vision in the names of finished films'
+            'quickshell: the bar widget'
+            'networkmanager: connecting the VPN from Echo, and restarting the engine when it returns'
+            'xdg-desktop-portal: the file and folder pickers'
+            'nordvpn-bin: connect NordVPN from Echo (AUR)'
+            'mullvad-vpn: connect Mullvad from Echo'
+            'proton-vpn-cli: connect Proton VPN from Echo')
+install=$pkgname.install
+# The engine's source is Transmission's release, by checksum: the official
+# repository at the commit in engine/version.cmake, checked in prepare().
+_engine=4.1.5
+# The public half of the key Echo's releases are signed with.
+_key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM20meyoDMixhwP61W38VuHCSMsWni3zScarGE2z5CXH'
+source=("echo::git+$url.git#tag=v$pkgver"
+        "https://github.com/transmission/transmission/releases/download/$_engine/transmission-$_engine.tar.xz")
+# Echo's source is a tag, and its signature is checked in prepare().
+sha256sums=('SKIP'
+            '187b86e72850fad36d0cc29ec8a7e7983668c497c674c09247be881efe386105')
+
+_refuse() {
+  printf '==> ERROR: %s\n' "$1" >&2
+  return 1
+}
+
+prepare() {
+  cd "$srcdir/echo"
+
+  # The tag must be signed with Echo's release key, and be this release of the
+  # commit checked out: the same checks Echo's own updater makes.
+  git cat-file tag "refs/tags/v$pkgver" >"$srcdir/tag" || _refuse "v$pkgver isn't a signed tag"
+  sed -n '/^-----BEGIN SSH SIGNATURE-----$/,$p' "$srcdir/tag" >"$srcdir/tag.signature"
+  sed '/^-----BEGIN SSH SIGNATURE-----$/,$d' "$srcdir/tag" >"$srcdir/tag.payload"
+  printf 'echo-release namespaces="git" %s\n' "$_key" >"$srcdir/tag.signers"
+  ssh-keygen -Y verify -f "$srcdir/tag.signers" -I echo-release -n git -s "$srcdir/tag.signature" \
+    <"$srcdir/tag.payload" || _refuse "v$pkgver isn't signed with Echo's release key"
+  sed '/^$/q' "$srcdir/tag.payload" >"$srcdir/tag.headers"
+  grep -qx "object $(git rev-parse HEAD)" "$srcdir/tag.headers" &&
+    grep -qx 'type commit' "$srcdir/tag.headers" && grep -qx "tag v$pkgver" "$srcdir/tag.headers" ||
+    _refuse "the signature of v$pkgver is for another release"
+  grep -qF "setApplicationVersion(\"$pkgver\")" src/main.cpp || _refuse "the source says another version"
+
+  # The engine's release must be the one this Echo pins.
+  grep -qx "set(ENGINE_VERSION \"$_engine\")" engine/version.cmake ||
+    _refuse "this Echo pins another engine than $_engine"
+  local commit
+  commit="$(sed -n 's/^set(ENGINE_COMMIT "\([0-9a-f]\{40\}\)").*/\1/p' engine/version.cmake)"
+  [[ -n $commit && $(<"$srcdir/transmission-$_engine/REVISION") == "$commit" ]] ||
+    _refuse "Transmission's $_engine isn't the commit this Echo pins"
+}
+
+build() {
+  cmake -S echo -B build \
+    -DCMAKE_BUILD_TYPE=None \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DBUILD_TESTING=OFF \
+    -DECHO_TORRENT_PACKAGE_UPDATE="paru -Syu $pkgname" \
+    -DECHO_TORRENT_ENGINE_SOURCE="$srcdir/transmission-$_engine"
+  cmake --build build
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+}

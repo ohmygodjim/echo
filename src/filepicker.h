@@ -12,9 +12,12 @@ public:
     using QObject::QObject;
 
     virtual void openTorrent() = 0;
+    // For one of Echo's folders.
+    virtual void openFolder() { emit failed({}); }
 
 signals:
     // Once for each file chosen.
     void selected(const QUrl &url);
+    void folderSelected(const QUrl &url);
     void failed(const QString &message);
 };

@@ -17,6 +17,9 @@ inline const char *const kBindV4 = "10.14.0.2";
 // it try, and leak the attempts.
 inline const char *const kBindV6 = "2001:db8::1";
 inline const char *const kVpnInterface = "surfshark0";
+// Bound while the locked tunnel is away and its address unknown: no one's
+// (documentation range), so nothing is served until it is back.
+inline const char *const kNoAddress = "192.0.2.1";
 // Not Transmission's default, so another client on this machine can keep it.
 constexpr int kPeerPort = 51415;
 

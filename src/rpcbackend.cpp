@@ -1,5 +1,7 @@
 #include "rpcbackend.h"
+
 #include "safefile.h"
+#include "tunnelprobe.h"
 
 #include "held.h"
 
@@ -129,6 +131,11 @@ RpcBackend::RpcBackend(const RpcOptions &options, QObject *parent)
         m_lookTimer.start();
     });
     connect(&m_lookTimer, &QTimer::timeout, this, &RpcBackend::look);
+    // A filed film has a new name and folder: the details say so at once.
+    connect(this, &Backend::movieMoved, this, [this](const QString &hash, bool ok) {
+        if (ok && hash == m_selected)
+            refreshDetails();
+    });
     connect(&m_vpn, &VpnMonitor::changed, this, [this] {
         m_probed.invalidate();
         publishVpn();
@@ -140,6 +147,10 @@ void RpcBackend::start() {
     if (m_started)
         return;
     m_started = true;
+    m_lock = m_options.readRecord();
+    m_options.useLock(m_lock);
+    m_vpn.setOptions(m_options);
+    publishSetup();
     loadPending();
     readQueue();
     m_vpn.start();
@@ -336,6 +347,18 @@ void RpcBackend::pollDetails() {
         });
 }
 
+void RpcBackend::refreshDetails() {
+    const QString selected = m_selected;
+    rpc("torrent_get", {{"ids", ids({selected})}, {"fields", detailFields}}, m_options.requestTimeoutMs,
+        [this, selected](const RpcReply &reply) {
+            const QJsonArray found = reply.result.value("torrents").toArray();
+            if (!reply.ok() || selected != m_selected || found.isEmpty())
+                return; // the poll will say
+            readDetails(found.first().toObject());
+            emit detailsChanged(m_details);
+        });
+}
+
 // Whether the daemon's traffic is tied to the VPN: read from the sockets it
 // really has, since the RPC doesn't report the bind addresses.
 void RpcBackend::pollLock() {
@@ -352,15 +375,44 @@ void RpcBackend::pollLock() {
     const bool recent = m_tie == Probe::Tie::Tied && !m_leaky && m_probed.isValid()
         && !m_probed.hasExpired(options.reprobeMs);
     const qint64 fresh = recent ? m_tiePid : 0;
-    OffThread::run(this, [options, port, likely, fresh] { return see(options, port, likely, fresh); },
+    // Asking systemd runs a program, so not at every poll.
+    const bool askUnit = !m_unitAsked.isValid() || m_unitAsked.hasExpired(options.reprobeMs) || m_unitPid != m_pid;
+    OffThread::run(this, [options, port, likely, fresh, askUnit] { return see(options, port, likely, fresh, askUnit); },
                    [this](const Sight &sight) {
                        judgeTie(sight);
                        pollDone();
                    });
 }
 
-RpcBackend::Sight RpcBackend::see(const RpcOptions &options, int peerPort, qint64 likely, qint64 fresh) {
+namespace {
+
+// Anyone may ask systemd this.
+RootSide::UnitState askUnits(const RpcOptions &options) {
+    if (options.unitState)
+        return options.unitState();
+    if (options.unit.isEmpty())
+        return {};
+    QProcess systemctl;
+    systemctl.setStandardInputFile(QProcess::nullDevice());
+    systemctl.start("systemctl", {"show", "--no-pager", "-p", "Id", "-p", "ActiveState", "-p", "MainPID",
+                                  "-p", "InvocationID", "-p", "RestrictNetworkInterfaces", options.unit,
+                                  options.watchUnit});
+    if (!systemctl.waitForFinished(3000) || systemctl.exitCode() != 0) {
+        systemctl.kill();
+        systemctl.waitForFinished(1000);
+        return {};
+    }
+    return RootSide::parseUnits(systemctl.readAllStandardOutput(), options.unit, options.watchUnit);
+}
+
+} // namespace
+
+RpcBackend::Sight RpcBackend::see(const RpcOptions &given, int peerPort, qint64 likely, qint64 fresh, bool askUnit) {
     Sight sight;
+    // The lock first: the rest is judged by what it holds now.
+    sight.lock = given.readRecord();
+    RpcOptions options = given;
+    options.useLock(sight.lock);
     sight.pid = options.findDaemon ? options.findDaemon(options.engineDir)
                                    : Probe::findDaemon(options.engineDir, likely);
     sight.probed = sight.pid > 0 && sight.pid != fresh;
@@ -370,6 +422,13 @@ RpcBackend::Sight RpcBackend::see(const RpcOptions &options, int peerPort, qint6
             : Probe::sockets(sight.pid, peerPort, options.bindV4, options.bindV6);
     sight.settingsTied = engineSettingsTied(options);
     sight.recreated = sight.pid > 0 && vpnRecreated(options);
+    if (sight.lock.valid) {
+        QByteArray report;
+        if (SafeFile::read(QFileInfo(engineSocket(options)).path() + "/" + TunnelProbe::kReportName, 4096, &report))
+            sight.probe = TunnelProbe::read(report, sight.lock.ifindex, TunnelProbe::now());
+        if (askUnit)
+            sight.unit = askUnits(options);
+    }
     sight.queue = Prepare::Store(options.configDir).read();
     sight.progress = Prepare::readProgress(options.progressFile);
     sight.names = Names::Store(options.configDir).read();
@@ -385,6 +444,15 @@ void RpcBackend::judgeTie(const Sight &sight) {
     m_progress = sight.progress;
     m_names = sight.names;
     m_recreated = sight.recreated;
+    m_lock = sight.lock;
+    m_options.useLock(m_lock);
+    m_vpn.setOptions(m_options);
+    m_probe = sight.probe;
+    if (sight.unit) {
+        m_unit = *sight.unit;
+        m_unitAsked.start();
+        m_unitPid = sight.pid;
+    }
     if (sight.probed) {
         m_served = sight.sockets.served;
         m_socketsRead = sight.sockets.read;
@@ -409,6 +477,12 @@ void RpcBackend::judgeTie(const Sight &sight) {
     // and the absence of any other socket have to do.
     m_mayStart = tie == Probe::Tie::Tied
         || (tie == Probe::Tie::Unknown && answered && !m_leaky && sight.sockets.read && sight.settingsTied);
+    // A daemon too busy to answer, seen on the tunnel before, still is as
+    // long as its sockets say so.
+    if (tie == Probe::Tie::Tied)
+        m_provenPid = sight.pid;
+    else if (tie == Probe::Tie::Exposed || (sight.probed && sight.sockets.tie != Probe::Tie::Tied))
+        m_provenPid = 0;
     m_tie = tie;
     m_tiePid = m_pid = sight.pid;
 }
@@ -442,6 +516,7 @@ void RpcBackend::pollDone() {
     becomeReady();
     schedule();
     prefetchVideo();
+    retryRemovals();
     sendPending();
     // It looks after the drives for as long as the engine runs.
     if (!m_options.commandLine && m_pid > 0 && (!m_keeperStarted.isValid() || m_keeperStarted.hasExpired(30000)))
@@ -517,7 +592,7 @@ void RpcBackend::pollFailed(const RpcReply &reply) {
     look();
     m_lookTimer.start();
     schedule();
-    if (!m_options.unit.isEmpty() && reply.kind == RpcReply::Unreachable) {
+    if (!m_options.commandLine && !m_options.unit.isEmpty() && reply.kind == RpcReply::Unreachable) {
         auto *query = new QProcess(this);
         connect(query, &QProcess::finished, this, [this, query](int code) {
             const bool failed = code == 0;
@@ -587,21 +662,10 @@ void RpcBackend::judged(const Sight &sight, const Probe::ProcessSample &sample) 
     signs.idleMs = m_writingSince.isValid() ? m_writingSince.elapsed() : signs.silentMs;
     signs.ageMs = sample.ageMs;
     m_state = judge(signs, m_options.graceMs);
-    // Stopped by its lock: a reason and what to do, not a crash.
-    const bool shut = !sample.alive && !signs.starting && !m_options.lockStopped.isEmpty()
-        && QFileInfo::exists(m_options.lockStopped);
-    bool lockStuck = false;
-    if (shut) {
-        m_state = Engine::Stopped;
-        QFile why(m_options.lockStopped);
-        lockStuck = why.open(QIODevice::ReadOnly) && why.read(64).trimmed() == "lock-stuck";
-    }
 
     switch (m_state) {
     case Engine::Stopped:
-        m_stateText = !shut ? tr("The engine is stopped")
-            : lockStuck ? tr("Echo stopped because it couldn't check its VPN lock. Press Start Engine to try again.")
-                        : tr("Echo stopped because the VPN connection changed. Press Start Engine to check it again.");
+        m_stateText = tr("The engine is stopped");
         break;
     case Engine::Starting:
         m_stateText = sample.alive && !(signs.unreachable && sample.ageMs < 30000)
@@ -711,6 +775,8 @@ void RpcBackend::checkDrive(std::function<void()> then) {
         // The folder is not looked for without its mount, and never created.
         state.folder = mounted && QFileInfo(options.downloadDir).isDir();
         state.fill = state.folder && options.needsFill(options.downloadDir);
+        state.fixed = mounted && !options.downloadMount.isEmpty()
+            && Probe::fixedDisk(options.downloadMount, options.mountTable, options.sysDevices);
         if (listMovies && (options.moviesMount.isEmpty() || Probe::mountPoints().contains(options.moviesMount)))
             state.movies = QDir(options.moviesDir).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
         else
@@ -847,8 +913,12 @@ QString RpcBackend::driveName() const {
 }
 
 QString RpcBackend::driveProblem() const {
-    if (m_options.configBroken)
-        return tr("Echo's settings file can't be read: %1").arg(m_options.configDir + "/echo-torrent.json");
+    if (m_options.configBroken) {
+        if (!m_options.configBackupName.isEmpty())
+            return tr("Echo could not read its settings file, so the broken copy was saved as %1 and defaults are in use")
+                .arg(m_options.configBackupName);
+        return tr("Echo could not read its settings file, so defaults are in use");
+    }
     if (!m_drive.mounted)
         return tr("The drive %1 isn't connected").arg(driveName());
     return tr("The download folder is missing: %1").arg(m_options.downloadDir);
@@ -920,8 +990,10 @@ void RpcBackend::readTorrents(const QJsonArray &torrents) {
         if (entry.status == 2)
             data.progress = qBound(0.0, t.value("recheck_progress").toDouble(), 1.0);
         const int error = t.value("error").toInt();
-        if (error != 0)
-            data.errorText = plain(t.value("error_string").toString());
+        if (error != 0) {
+            const QString rawError = t.value("error_string").toString();
+            data.errorText = isDiskFullError(rawError) ? diskFullRowText() : plain(rawError);
+        }
         // 1 and 2 are a tracker's complaints; the torrent itself carries on.
         if (error == 3)
             data.state = TorrentState::Error;
@@ -930,6 +1002,15 @@ void RpcBackend::readTorrents(const QJsonArray &torrents) {
     }
     m_torrents = list;
     m_known = known;
+    for (auto it = m_announce.begin(); it != m_announce.end();) {
+        if (!known.contains(it.key())) {
+            ++it;
+            continue;
+        }
+        const QString name = it.value();
+        it = m_announce.erase(it);
+        finish("add", true, tr("Added %1").arg(name));
+    }
     // Gone once listed; a list asked for before the add may not have it yet.
     for (auto it = m_arriving.begin(); it != m_arriving.end();)
         it = known.contains(it.key()) || ++it->polls > 2 ? m_arriving.erase(it) : std::next(it);
@@ -954,6 +1035,15 @@ void RpcBackend::readDetails(const QJsonObject &t) {
               {"magnet", magnetOf(t.value("magnet_link"))}};
     const QJsonArray files = t.value("files").toArray();
     const QJsonArray stats = t.value("file_stats").toArray();
+    // Headed by the name the list shows.
+    const QString folder = t.value("download_dir").toString();
+    const Names::Record named = m_names.torrents.value(d.hash);
+    if (named.single && !renamedTo(d.hash, name, folder).isEmpty())
+        d.info.insert("name", plain(named.to));
+    if (files.size() == 1)
+        if (const QString filed = filedName(name, folder, {files.first().toObject().value("name").toString()});
+            !filed.isEmpty())
+            d.info.insert("name", filed);
     for (qsizetype i = 0; i < files.size(); ++i) {
         const QJsonObject file = files[i].toObject();
         const QJsonObject stat = stats.at(i).toObject();
@@ -998,13 +1088,20 @@ void RpcBackend::readDetails(const QJsonObject &t) {
     m_details = d;
 }
 
+QString RpcBackend::filedName(const QString &name, const QString &folder, const QStringList &files) const {
+    if (files != QStringList{name} || !MovieNames::isVideo(name)
+        || QDir::cleanPath(QFileInfo(folder).path()) != QDir::cleanPath(m_options.moviesDir))
+        return {};
+    return plain(QFileInfo(folder).fileName());
+}
+
 void RpcBackend::publishEngine() {
     EngineStatus status;
     status.state = m_state;
     status.stateText = m_stateText;
     status.driveMounted = m_drive.mounted;
     status.driveName = driveName();
-    status.driveRemovable = m_drive.mounted && !m_options.downloadMount.isEmpty();
+    status.driveRemovable = m_drive.mounted && !m_options.downloadMount.isEmpty() && !m_drive.fixed;
     status.ejecting = m_store.read().ejecting();
     status.freeBytes = m_freeBytes;
     status.altSpeed = m_altSpeed;
@@ -1039,10 +1136,9 @@ void RpcBackend::publishTorrents() {
         }
         const Known known = m_known.value(torrent.hash);
         // A single film filed into the library goes by the folder made for it.
-        if (torrent.filed && known.files.size() == 1 && known.files.first() == known.name
-            && MovieNames::isVideo(known.name)
-            && QDir::cleanPath(QFileInfo(known.folder).path()) == QDir::cleanPath(m_options.moviesDir))
-            torrent.name = plain(QFileInfo(known.folder).fileName());
+        if (const QString filed = torrent.filed ? filedName(known.name, known.folder, known.files) : QString();
+            !filed.isEmpty())
+            torrent.name = filed;
         if (torrent.folder == m_options.stagingDir())
             torrent.folder = m_options.downloadDir;
         if (const Prepare::Job *job = m_queue.find(torrent.hash)) {
@@ -1141,6 +1237,22 @@ QString RpcBackend::prepareError(const QString &code) {
     return tr("The drive couldn't be written to");
 }
 
+bool RpcBackend::isDiskFullError(const QString &errorString) {
+    return errorString.contains("No space left on device", Qt::CaseInsensitive)
+        || errorString.contains("ENOSPC", Qt::CaseInsensitive)
+        || errorString.contains("errno 28", Qt::CaseInsensitive);
+}
+
+QString RpcBackend::diskFullRowText() {
+    return tr("Drive is full — free space, then resume");
+}
+
+QString RpcBackend::diskFullBannerText(const QString &driveName) {
+    if (!driveName.trimmed().isEmpty())
+        return tr("%1 is full, so downloading paused. Free space or pick another folder").arg(driveName.trimmed());
+    return tr("Your download drive is full, so downloading paused. Free space or pick another folder");
+}
+
 void RpcBackend::startKeeper(std::function<void()> then) {
     m_keeperStarted.start();
     const QStringList command = m_options.keeperCommand;
@@ -1170,6 +1282,7 @@ void RpcBackend::publishVpn() {
     status.location = m_vpn.location();
     status.locked = m_tie == Probe::Tie::Tied;
     status.exposed = m_tie == Probe::Tie::Exposed;
+    status.lockState = lockState();
     const bool running = m_pid > 0;
     if (status.exposed)
         status.statusText = tr("This engine isn't tied to the VPN, so torrent traffic can go outside it");
@@ -1177,10 +1290,15 @@ void RpcBackend::publishVpn() {
         status.statusText = tr("Connecting…");
     else if (status.connected && cutOff())
         status.statusText = tr("The VPN is back, but the engine has to be restarted to use it");
+    else if (status.lockState == Lock::State::NoTraffic)
+        status.statusText = tr("The VPN is connected, but nothing comes back through it");
     else if (status.connected && running && !status.locked)
         status.statusText = tr("The VPN is on, but Echo can't tell yet whether torrents are tied to it");
-    else if (status.connected && !status.location.isEmpty())
+    // Only "on" may say protected.
+    else if (status.lockState == Lock::State::On && !status.location.isEmpty())
         status.statusText = tr("Protected through %1").arg(status.location);
+    else if (status.connected && !status.location.isEmpty())
+        status.statusText = tr("VPN connected: %1").arg(status.location);
     else if (status.connected)
         status.statusText = tr("VPN connected");
     else if (status.locked || (running && m_mayStart))
@@ -1189,12 +1307,132 @@ void RpcBackend::publishVpn() {
         status.statusText = tr("VPN is off, and Echo can't tell whether torrents are tied to it");
     else
         status.statusText = tr("VPN is off");
+    status.applying = m_applyingLock;
+    status.applyMessage = m_applyingLock ? m_applyMessage : QString();
+    status.configured = m_lock.valid;
+    status.interfaceName = m_lock.interface;
+    status.providerName = m_lock.valid ? m_vpn.provider(m_lock.interface) : QString();
+    const QList<VpnDetect::Candidate> found = m_vpn.candidates();
+    // With nothing locked yet, the one usable tunnel is offered already picked.
+    // Nothing is locked by that.
+    status.selectedInterface = !m_selectedInterface.isEmpty() || m_lock.valid ? m_selectedInterface
+                                                                            : VpnDetect::preselect(found);
+    status.connectError = status.connected ? QString() : m_connectError;
+    status.canConnect = m_vpn.command(connectTarget(status.selectedInterface)).isValid();
+    bool listedLock = false;
+    QStringList approved = approvedInterfaces();
+    if (m_lock.valid && !approved.contains(m_lock.interface))
+        approved << m_lock.interface;
+    for (const VpnDetect::Candidate &candidate : found) {
+        Tunnel tunnel;
+        tunnel.interface = candidate.link.name;
+        tunnel.provider = m_vpn.provider(tunnel.interface);
+        tunnel.kind = candidate.kind;
+        tunnel.connected = candidate.link.up && !candidate.link.v4.isEmpty();
+        tunnel.carriesPublicRoute = candidate.carries4;
+        tunnel.approved = approved.contains(tunnel.interface);
+        listedLock = listedLock || (m_lock.valid && tunnel.interface == m_lock.interface);
+        // One approved and merely off is still the one to use.
+        const bool away = tunnel.approved
+            && (candidate.problem == VpnDetect::Problem::Down || candidate.problem == VpnDetect::Problem::NoAddress);
+        tunnel.usable = candidate.problem == VpnDetect::Problem::None || away;
+        if (!tunnel.usable)
+            tunnel.unusableReason = VpnDetect::problemText(candidate.problem);
+        tunnel.onDemand = away;
+        tunnel.canConnect = m_vpn.command(tunnel.interface).isValid();
+        if (tunnel.approved && status.connected)
+            tunnel.location = status.location;
+        status.detected << tunnel;
+    }
+    // Approved and not there at all.
+    if (m_lock.valid && !listedLock) {
+        Tunnel locked;
+        locked.interface = m_lock.interface;
+        locked.provider = status.providerName;
+        locked.kind = m_lock.kind;
+        locked.usable = true;
+        locked.approved = true;
+        locked.onDemand = true;
+        locked.canConnect = m_vpn.command(locked.interface).isValid();
+        status.detected.prepend(locked);
+    }
     emit vpnChanged(status);
+}
+
+// Before anything is locked, Connect is for what is picked.
+QString RpcBackend::connectTarget(const QString &selected) const {
+    return m_lock.valid ? m_lock.interface : selected;
+}
+
+Lock::State RpcBackend::lockState() const {
+    Lock::Evidence evidence;
+    evidence.configured = m_lock.valid;
+    evidence.applying = m_applyingLock;
+    if (!evidence.configured)
+        return Lock::state(evidence);
+    evidence.startFailed = m_unitFailed || m_lock.state == "failed";
+    evidence.present = lockPresent();
+    evidence.table = m_lock.table;
+    evidence.lockedIndex = m_lock.ifindex;
+    // Asked now: a tunnel made anew since the last look isn't the one held.
+    evidence.currentIndex = QNetworkInterface::interfaceIndexFromName(m_lock.interface);
+    evidence.identityMatches = !cutOff();
+    // The route and the kind are as detection last saw them, and count only for
+    // the very interface that is there now.
+    const VpnDetect::Link *link = m_vpn.snapshot().find(m_lock.interface);
+    if (m_vpn.snapshot().valid && link && link->index == evidence.currentIndex) {
+        // Something else holding the name fails as that, not as unrouted.
+        if (VpnDetect::tunnelKind(*link) != m_lock.kind)
+            evidence.identityMatches = false;
+        else
+            evidence.route = VpnDetect::problem(*link, m_vpn.snapshot()) == VpnDetect::Problem::None
+                ? Lock::Check::Passed
+                : Lock::Check::Failed;
+    }
+    evidence.probe = m_probe;
+    evidence.unit = RootSide::unitProof(m_lock, m_unit, m_pid);
+    evidence.engineUp = m_pid > 0;
+    evidence.engineTied = m_pid > 0 && m_provenPid == m_pid;
+    evidence.exposed = m_tie == Probe::Tie::Exposed;
+    return Lock::state(evidence);
+}
+
+bool RpcBackend::lockPresent() const {
+    return VpnMonitor::interfaceHolds(m_lock.interface, m_lock.v4);
+}
+
+void RpcBackend::publishSetup() {
+    SetupStatus status;
+    const Folders folders = wanted();
+    status.needsSetup = needsSetup();
+    status.applying = m_applying;
+    status.applyMessage = m_applyMessage;
+    status.lastError = m_setupError;
+    // What the root side stopped or refused the engine for.
+    if (status.lastError.isEmpty() && m_pid <= 0 && !m_lock.reason.isEmpty())
+        status.lastError = tr("The engine is stopped: %1").arg(plain(m_lock.reason));
+    status.downloadDir = folders.downloads;
+    status.foldersPendingApply = !status.needsSetup && m_pick && !within(folders);
+    status.downloadDirOnRemovable = m_drive.mounted && !m_options.downloadMount.isEmpty() && !m_drive.fixed;
+    status.downloadDirNeedsPrealloc = m_drive.fill;
+    status.filmsEnabled = folders.filmsOn;
+    status.filmsDir = folders.filmsOn ? folders.films : QString();
+    // Everything that can change while running.
+    const QString told = QStringList{QString::number(status.downloadDirOnRemovable),
+                                     QString::number(status.downloadDirNeedsPrealloc), QString::number(status.needsSetup),
+                                     QString::number(status.applying), status.applyMessage, status.lastError,
+                                     status.downloadDir, QString::number(status.filmsEnabled), status.filmsDir,
+                                     QString::number(status.foldersPendingApply)}.join('\n');
+    if (told == m_setupSent)
+        return;
+    m_setupSent = told;
+    emit setupChanged(status);
 }
 
 void RpcBackend::publish() {
     publishEngine();
     publishVpn();
+    publishSetup();
     publishTorrents();
 }
 
@@ -1237,6 +1475,7 @@ void RpcBackend::loadPending() {
         errors.insert(found.id(), found.error);
     bool changed = false;
     QSet<QString> have;
+    QStringList said;
     for (qsizetype i = 0; i < m_pending.size();) {
         Pending &torrent = m_pending[i];
         const QString id = entry(torrent).id();
@@ -1244,9 +1483,18 @@ void RpcBackend::loadPending() {
         // What is being sent is this process's to settle.
         if (!torrent.sending && found == errors.constEnd()) {
             // The helper sent it, or forgot it.
-            if (torrent.error.isEmpty())
-                arriving(torrent);
-            m_pending.removeAt(i);
+            const Pending gone = m_pending.takeAt(i);
+            if (gone.error.isEmpty()) {
+                arriving(gone);
+                // It had no window to say so in; here it is said once the
+                // engine lists it, or now for one that can't be looked for.
+                if (!m_options.commandLine && !m_courier) {
+                    if (gone.hash.isEmpty())
+                        said << gone.name; // told after the loop
+                    else
+                        m_announce.insert(gone.hash, gone.name);
+                }
+            }
             changed = true;
             continue;
         }
@@ -1274,6 +1522,8 @@ void RpcBackend::loadPending() {
     }
     if (changed && m_ready)
         publishTorrents();
+    for (const QString &name : std::as_const(said))
+        finish("add", true, tr("Added %1").arg(name));
 }
 
 bool RpcBackend::listedAsFiled(const QString &hash) const {

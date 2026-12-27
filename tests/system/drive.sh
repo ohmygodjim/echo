@@ -96,7 +96,7 @@ stop_daemon() {
 seeders=()
 # seed NAME [rate] [only the first this many pieces]
 seed() {
-  NS="${SEED_NS:-$NS}" in_ns "$W/seed-$1.pid" python3 -I "$PEER" seed "$SRC/$1" 10.14.0.2 51415 --from $PEER_ADDR --rate "${2:-0}" --upto "${3:-0}" \
+  NS="${SEED_NS:-$NS}" in_ns "$W/seed-$1.pid" python3 -I "$PEER" seed "$SRC/$1" 10.14.0.2 51415 --from 10.14.0.3 --rate "${2:-0}" --upto "${3:-0}" \
     >>"$W/seed.log" 2>&1 &
   seeders+=("$W/seed-$1.pid")
 }
@@ -115,7 +115,7 @@ set_up() {
   make_drive
   rm -rf "$DL" "$MNT"/.Trash*; mkdir -p "$DL"
   make_namespace; tunnel_up; routes tunnel
-  sudo ip -n "$NS" addr add "$PEER_ADDR/32" dev surfshark0
+  sudo ip -n "$NS" addr add 10.14.0.3/16 dev surfshark0
   printf '{"downloadDir":"%s","moviesDir":"%s","mount":"%s"}\n' "$DL" "$MNT/Movies" "$MNT" >"$CONFIG/echo-torrent.json"
   cat >"$CONFIG/engine/settings.json" <<JSON
 {"rpc-enabled":true,"rpc-bind-address":"unix:$SOCK","rpc-socket-mode":"0600","rpc-authentication-required":false,

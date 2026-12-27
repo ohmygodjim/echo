@@ -38,6 +38,9 @@
 #ifndef ECHO_UPDATE_REMOTE
 #define ECHO_UPDATE_REMOTE ""
 #endif
+#ifndef ECHO_PACKAGE_UPDATE
+#define ECHO_PACKAGE_UPDATE ""
+#endif
 
 namespace {
 
@@ -807,6 +810,26 @@ struct Job {
         return fail(Words::tr("The new engine didn't work, so the old one was put back"));
     }
 
+    // After a package upgrade, with nothing else to finish: the running engine
+    // is restarted as after an update of Echo's own, and checked the same way.
+    bool restartStale() const {
+        const auto held = quiet();
+        if (!held)
+            return fail(Words::tr("A job never finished, so the engine wasn't restarted"));
+        Update::EngineView before;
+        if (!o.view(&before))
+            return fail(Words::tr("The engine isn't answering, so it wasn't restarted"));
+        const QString problem = o.startProblem();
+        if (!problem.isEmpty())
+            return fail(Words::tr("The engine couldn't be started again now, so it wasn't restarted: %1").arg(problem));
+        tell(Update::Progress::Building, Words::tr("Restarting the engine"));
+        const bool back = restartEngine(before);
+        restartHelper();
+        if (!back)
+            return fail(Words::tr("The engine didn't come back as it was. Check your torrents"));
+        return tell(Update::Progress::Done, Words::tr("The engine was restarted and runs the new version"));
+    }
+
     // Only an installed setup has a helper's unit; it is never cut short, as
     // the job lock is held.
     void restartHelper() const {
@@ -1276,6 +1299,8 @@ Options Options::fromEnvironment() {
     o.startProblem = [rpc] { return engineRestartProblem(rpc); };
     o.foldersShut = [rpc] { return rpc.foldersShut(); };
     o.tryEngine = smokeEngine;
+    o.packageUpdate = ECHO_PACKAGE_UPDATE;
+    o.socketFile = rpc.socketPath;
 
     o.echoRemote = readJson(o.configDir + "/updates.json").value("echoRemote").toString();
     if (o.echoRemote.isEmpty())
@@ -1413,10 +1438,13 @@ static bool finishInterrupted(const Options &o, const std::function<void(const P
 }
 
 bool interrupted(const Options &o) {
-    return QFileInfo::exists(o.stateDir + "/swap.json") && lockFile(o.stateDir + "/update.lock", LOCK_EX);
+    // A packaged copy swaps nothing; a record left by a source install isn't its.
+    return o.packageUpdate.isEmpty() && QFileInfo::exists(o.stateDir + "/swap.json") && lockFile(o.stateDir + "/update.lock", LOCK_EX);
 }
 
 bool recover(const Options &o, const std::function<void(const Progress &)> &report) {
+    if (!o.packageUpdate.isEmpty())
+        return true;
     const auto running = lockFile(o.stateDir + "/update.lock", LOCK_EX);
     return !running || finishInterrupted(o, report); // else someone is at it
 }
@@ -1484,9 +1512,55 @@ QList<Item> offered(const Options &o, const Memory &memory, bool askRunning) {
         }
         result << item;
     }
-    if (systemOld(o))
-        result.prepend(Item{"system", {}, systemFilesOld(o) ? QString() : "folders", false, {}, {}}); // the window leads with it
+    if (unfinished(o)) // the window leads with it
+        result.prepend(Item{"system", {},
+                            systemFilesOld(o) ? QString() : engineStale(o) ? "restart" : "folders", false, {}, {}});
     return result;
+}
+
+QString howToUpdate(const Options &o, const Item &item) {
+    if (item.kind == "engine")
+        return Words::tr("Transmission %1 is out. Echo's engine comes with its package, so it arrives with a package "
+                         "update: %2")
+            .arg(item.latest, o.packageUpdate);
+    return Words::tr("Echo %1 is available. Update it with your package manager: %2").arg(item.latest, o.packageUpdate);
+}
+
+bool engineStale(const Options &o) {
+    if (o.packageUpdate.isEmpty())
+        return false; // Echo's own updates restart the engine themselves
+    const QFileInfo socket(o.socketFile);
+    if (o.socketFile.isEmpty() || !socket.exists())
+        return false; // not running
+    // A package manager keeps a file's build time: when it was put here is the
+    // time its entry last changed.
+    for (const QString &path : {o.engineBinary, o.appBinary}) {
+        const QDateTime put = QFileInfo(path).fileTime(QFileDevice::FileMetadataChangeTime);
+        if (put.isValid() && socket.lastModified() < put)
+            return true;
+    }
+    return false;
+}
+
+bool unfinished(const Options &o) {
+    return systemOld(o) || engineStale(o);
+}
+
+QString packagedSystemFiles(const Options &o) {
+    const QString bad = Words::tr("The system files aren't as the package installed them, so nothing was run. "
+                                  "Reinstall the package");
+    QStringList paths{o.systemDir, o.systemDir + "/bin", o.systemDir + "/bin/install-system", o.systemDir + "/share",
+                      o.systemDir + "/share/system"};
+    const QDir share(o.systemDir + "/share/system");
+    for (const QString &name : share.entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
+        paths << share.filePath(name);
+    for (const QString &path : std::as_const(paths)) {
+        const QFileInfo file(path);
+        if (file.isSymLink() || !file.exists() || file.ownerId() != o.packageOwner
+            || (file.permissions() & (QFile::WriteGroup | QFile::WriteOther)))
+            return bad;
+    }
+    return {};
 }
 
 QString sshKeyIn(const QByteArray &text) {
@@ -1670,6 +1744,8 @@ QString verifiedSystemFiles(const Options &o, const QString &folder) {
 
 bool install(const Options &o, const Item &item, const std::function<void(const Progress &)> &report) {
     const Job job{o, item, report};
+    if (!o.packageUpdate.isEmpty()) // never around the package manager
+        return job.fail(howToUpdate(o, item));
     std::shared_ptr<void> running;
     for (int i = 0; i < 20 && !(running = lockFile(o.stateDir + "/update.lock", LOCK_EX)); ++i)
         QThread::msleep(100);
@@ -1758,7 +1834,7 @@ void Updates::begin() {
     };
     connect(&m_follow, &QTimer::timeout, this, &Updates::follow);
     connect(&m_system, &QTimer::timeout, this, [this] {
-        if (!Update::systemOld(m_options))
+        if (!Update::unfinished(m_options))
             show(Update::Memory::load(m_options));
     });
     if (!m_scenario.isEmpty())
@@ -1842,6 +1918,8 @@ void Updates::show(const Update::Memory &memory) {
         m_text = !system ? QString()
             : m_items.first().latest == "folders"
             ? Words::tr("Echo's engine isn't allowed into your folders yet. Choose Allow folders to let it in")
+            : m_items.first().latest == "restart"
+            ? Words::tr("Echo was updated. Finish the update to restart its engine")
             : Words::tr("Echo's system files need updating. Finish the update to install them");
     }
     emit changed();
@@ -1892,7 +1970,18 @@ void Updates::install(const QString &kind) {
             const bool opened = m_options.terminal
                 && m_options.terminal({m_options.appBinary, "update", "--finish"});
             m_text = opened ? Words::tr("A terminal was opened to finish the update")
-                            : Words::tr("Run echo-torrent update --finish in a terminal");
+                            : Words::tr("Open Echo's Updates panel and choose Finish update");
+            emit changed();
+        }
+        return;
+    }
+    if (m_scenario.isEmpty() && packaged()) {
+        // Said, not done: the package manager's job.
+        for (const Update::Item &item : std::as_const(m_items)) {
+            if (item.kind != kind)
+                continue;
+            m_state = Ready;
+            m_text = Update::howToUpdate(m_options, item);
             emit changed();
         }
         return;
@@ -2041,6 +2130,8 @@ int runUpdateCommand(int argc, char *argv[]) {
         const Update::Memory memory = Update::checkAndRemember(options);
         const QList<Update::Item> offered = Update::offered(options, memory);
         const bool system = Update::systemOld(options);
+        const bool packaged = !options.packageUpdate.isEmpty();
+        const bool stale = Update::engineStale(options);
         QJsonArray items;
         for (const Update::Item &item : offered) {
             items << QJsonObject{{"kind", item.kind}, {"current", item.current}, {"latest", item.latest},
@@ -2050,6 +2141,8 @@ int runUpdateCommand(int argc, char *argv[]) {
             out << QJsonDocument(QJsonObject{{"echo", Update::statusName(memory.echo)},
                                              {"engine", Update::statusName(memory.engine)},
                                              {"systemFiles", system ? "old" : "current"},
+                                             {"packaged", packaged},
+                                             {"howToUpdate", options.packageUpdate},
                                              {"items", items}})
                        .toJson(QJsonDocument::Compact)
                 << Qt::endl;
@@ -2061,6 +2154,8 @@ int runUpdateCommand(int argc, char *argv[]) {
                 engine = engine || item.kind == "engine";
                 out << item.kind << " " << item.current << " -> " << item.latest
                     << (item.security ? " (security)" : "") << " " << item.notesUrl << Qt::endl;
+                if (packaged)
+                    out << Update::howToUpdate(options, item) << Qt::endl;
             }
             if (engine) {
                 out << Words::tr("Transmission's maintainers don't sign 4.1 releases: only GitHub does, which says a "
@@ -2069,10 +2164,11 @@ int runUpdateCommand(int argc, char *argv[]) {
             }
             if (system) {
                 out << (Update::systemFilesOld(options)
-                            ? Words::tr("Echo's system files need updating. Finish the update with: echo-torrent update --finish")
-                            : Words::tr("Echo's engine isn't allowed into your folders yet. Let it in with: "
-                                        "echo-torrent update --finish"))
+                            ? Words::tr("Echo's system files need updating. Finish the update to install them")
+                            : Words::tr("Echo's engine isn't allowed into your folders yet. Choose Allow folders to let it in"))
                     << Qt::endl;
+            } else if (stale) {
+                out << Words::tr("Echo was updated. Finish the update to restart its engine") << Qt::endl;
             }
             out << "echo: " << Update::statusName(memory.echo) << ", engine: " << Update::statusName(memory.engine)
                 << Qt::endl;
@@ -2097,7 +2193,21 @@ int runUpdateCommand(int argc, char *argv[]) {
         // signed.
         QTemporaryDir checked;
         QString from = options.systemDir;
-        if (options.signedBy.isEmpty()) {
+        if (!options.packageUpdate.isEmpty()) {
+            if (!Update::systemOld(options) && Update::engineStale(options)) {
+                const Update::Item item{"system", {}, {}, false, {}, {}};
+                const std::function<void(const Update::Progress &)> say = [&](const Update::Progress &progress) {
+                    out << progress.text << Qt::endl;
+                };
+                return Job{options, item, say}.restartStale() ? 0 : 1;
+            }
+            const QString problem = Update::packagedSystemFiles(options);
+            if (!problem.isEmpty()) {
+                err << problem << Qt::endl;
+                return 1;
+            }
+            out << Words::tr("These files came with the installed package.") << Qt::endl;
+        } else if (options.signedBy.isEmpty()) {
             out << Words::tr("This copy of Echo was built by hand: these are your build's own files, not a release "
                              "Echo checked.")
                 << Qt::endl;
@@ -2126,6 +2236,11 @@ int runUpdateCommand(int argc, char *argv[]) {
     if (arguments.size() == 2 && arguments[0] == "--install"
         && (arguments[1] == "echo" || arguments[1] == "engine")) {
         const Update::Options options = Update::Options::fromEnvironment();
+        if (!options.packageUpdate.isEmpty()) {
+            err << Words::tr("This copy of Echo is updated by your package manager: %1").arg(options.packageUpdate)
+                << Qt::endl;
+            return 1;
+        }
         // A job that is running keeps its progress to itself.
         if (!lockFile(options.stateDir + "/update.lock", LOCK_EX)) {
             err << Words::tr("Another update is running") << Qt::endl;

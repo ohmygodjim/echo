@@ -3,7 +3,6 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import EchoTorrent
-import "ColorUtil.js" as ColorUtil
 
 // An icon-only button: at least 28 px, with a tooltip saying what it does.
 ToolButton {

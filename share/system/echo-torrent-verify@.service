@@ -1,0 +1,14 @@
+# The root side's check at each start of %i's engine, which starts this and waits
+# (ExecStartPre=+). A unit of its own, outside the engine's sandbox: it has to
+# ask NetworkManager who made the tunnel, and the engine must not be able to.
+[Unit]
+Description=Checks the VPN for the Echo torrent engine of %i
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+TimeoutStartSec=60
+ExecStart=/usr/lib/echo-torrent/echo-lock verify %i
+PrivateTmp=yes
+NoNewPrivileges=yes
+SyslogIdentifier=echo-torrent-engine

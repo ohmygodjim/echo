@@ -66,7 +66,6 @@ if [[ -z $dest ]]; then
   if command -v nft >/dev/null && sudo nft list table inet echo_torrent >/dev/null 2>&1; then
     sudo nft delete table inet echo_torrent
   fi
-  sudo rm -rf /run/echo-torrent-lock
   if [[ -d /usr/lib/echo-torrent ]]; then sudo rmdir --ignore-fail-on-non-empty /usr/lib/echo-torrent; fi
   if [[ -d /etc/echo-torrent/installed ]]; then sudo rmdir --ignore-fail-on-non-empty /etc/echo-torrent/installed; fi
   if [[ -d /etc/echo-torrent ]]; then sudo rmdir --ignore-fail-on-non-empty /etc/echo-torrent; fi

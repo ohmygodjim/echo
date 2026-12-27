@@ -22,6 +22,7 @@ Popup {
     readonly property string state: popup.updates ? String(popup.updates.state) : "idle"
     readonly property var items: popup.updates && popup.updates.items ? popup.updates.items : []
     readonly property bool busy: popup.state === "checking" || popup.state === "building"
+    readonly property bool isPackaged: Boolean(popup.updates && popup.updates.packaged === true)
 
     padding: 14
     // Wider with larger text; scrolls where the window is too low for it.
@@ -166,6 +167,7 @@ Popup {
 
                     AccentButton {
                         objectName: itemRow.kind === "system" ? "finishUpdateButton" : ""
+                        visible: itemRow.kind === "system" || !popup.isPackaged
                         text: itemRow.kind !== "system" ? (itemRow.isSecurity ? qsTr("Update now") : qsTr("Update"))
                               : itemRow.latest === "folders" ? qsTr("Allow folders") : qsTr("Finish update")
                         fontPixelSize: Math.max(10, Theme.textSize - 2)
@@ -179,8 +181,20 @@ Popup {
 
             Label {
                 Layout.fillWidth: true
-                visible: popup.state === "available" && popup.items.some(item => item.kind === "engine")
+                visible: !popup.isPackaged && popup.state === "available" && popup.items.some(item => item.kind === "engine")
                 text: qsTr("Transmission's maintainers don't sign 4.1 releases: only GitHub does, which says a release was made on GitHub, not who approved it.")
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                font.family: popup.appFontFamily
+                font.pixelSize: Math.max(10, Theme.textSize - 2)
+                color: popup.mutedColor
+            }
+
+            Label {
+                Layout.fillWidth: true
+                objectName: "packagedUpdatesNote"
+                visible: popup.isPackaged && popup.state === "available" && popup.items.some(item => item.kind !== "system")
+                text: qsTr("Updates arrive through your system package manager.")
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 font.family: popup.appFontFamily

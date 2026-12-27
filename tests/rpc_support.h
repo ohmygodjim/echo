@@ -113,5 +113,8 @@ inline RpcOptions throwawayOptions(const QString &directory) {
     o.graceMs = 1500;
     o.reprobeMs = 0;
     o.moveDeadlineMs = 10000;
+    // Nothing of the host's tunnels or NetworkManager.
+    o.snapshot = [] { return VpnDetect::Snapshot(); };
+    o.programs = {{}, {}, {}};
     return o;
 }

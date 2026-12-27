@@ -9,41 +9,33 @@ prints. `bin/uninstall-system` takes it all out again. It installs:
 
 | File | What it is |
 |---|---|
-| `/etc/systemd/system/echo-torrent-engine.service` | the engine, as you, restricted to `surfshark0`, and shut into its own folders (see below) |
-| `/usr/lib/echo-torrent/engine-lock` | the engine's second lock: loads an nftables table before it starts, closes what it leaves behind when it stops |
-| `/etc/systemd/system/echo-torrent-engine-lock.service` | puts that table back if it is removed or changed; runs while the engine does, which stops without it |
+| `/etc/systemd/system/echo-torrent-engine@.service` | the engine, as your user, restricted to the chosen VPN tunnel (`RestrictNetworkInterfaces=`), and shut into its own folders (see below) |
+| `/usr/lib/echo-torrent/echo-lock` | the privileged lock helper: validates VPN identity (WireGuard/OpenVPN/NetworkManager), loads the dual-hook nftables table before the engine starts, and closes what it leaves behind when it stops |
+| `/etc/systemd/system/echo-torrent-watch.service` | watches links, addresses, routes, rules, nftables and mounts; reconciles the lock and stops the engine if the tunnel drops or can't be verified |
 | `/etc/echo-torrent/folders.json` | the folders the engine was let into, for Echo to read |
 | `/etc/echo-torrent/resolv.conf` | the VPN's name servers, seen by the daemon only |
-| `/etc/NetworkManager/dispatcher.d/90-echo-torrent-engine` | restarts a running engine when the tunnel comes up |
-| `/etc/polkit-1/rules.d/49-echo-torrent-engine.rules` | lets you start, stop and restart that one unit |
+| `/etc/polkit-1/rules.d/49-echo-torrent-engine.rules` | lets you start, stop and restart the engine unit |
 
 ### What protects what
 
-- **VPN kill switch.** The kernel drops every packet of the engine that isn't on
-  the tunnel, whatever its settings say. Loopback is shut too, so what a torrent
+- **VPN kill switch (any VPN).** Echo locks the engine to the VPN interface you
+  pick in Settings (WireGuard, OpenVPN, NetworkManager-managed tunnels, or a
+  manual interface). The kernel drops every packet of the engine that isn't on
+  that tunnel, whatever its settings say. Loopback is shut too, so what a torrent
   names can't reach services on this machine or your own networks. With the VPN off the engine
   still runs: the list, moves and removals work, and nothing connects.
-- **The second lock.** systemd's restriction alone is not enough: at every
-  `daemon-reload` (any package update does one) it looks the name `surfshark0`
-  up again, and it is gone as soon as the service stops, while the kernel may
-  still be sending what the engine had queued. So an nftables table (`inet
-  echo_torrent`, matching the engine's cgroup) lets its packets leave only by
-  the tunnel that was there when it started, and what is still queued is thrown
-  away at stop. The engine doesn't start without it, and stops if the unit
-  watching it does. A table that is flushed away or changed is put back for
-  that same tunnel; if another interface holds the name, the engine is
-  restarted where NetworkManager connected it (as after any reconnect) and
-  otherwise stopped, and Echo says why. A new address of the VPN's server is
-  let by. To know the tunnel again, Echo gives the interface an alias. Other
-  tables are not touched. A WireGuard tunnel's own encrypted packets are let by
-  to its peer's address and port alone, which `wg` (wireguard-tools) names.
-  Another program may still use the tunnel's address by another interface; only
-  what no program holds any more is shut in. Not covered: an interface that
-  takes the name `surfshark0` and is there when the engine *starts* (or
-  restarts) is taken for the tunnel by both locks, and between a firewall flush
-  and the table's return only systemd's restriction holds. Echo does not
-  protect against programs with admin rights: they can take over the
-  interface's number and name, or change the lock itself.
+- **Layered lock (`systemd` + `nftables` + watcher).** `systemd`'s
+  `RestrictNetworkInterfaces=` alone is not enough: at every `daemon-reload`
+  (any package update does one) it looks the interface name up again, and it is
+  gone as soon as the service stops, while the kernel may still be sending what
+  the engine had queued. So `echo-lock` loads an `nftables` table (`inet
+  echo_torrent`) with dual-hook `tag` and `judge` chains matching the engine's
+  cgroup, letting packets leave only through the exact verified tunnel (checking
+  WireGuard/OpenVPN/NM identity), and throws away queued packets at stop.
+  `echo-torrent-watch.service` continuously watches links, addresses, routes,
+  rules, `nftables` and mounts so a firewall flush or tunnel drop triggers an
+  immediate reconcile or stop. Privilege (`root` / `CAP_NET_ADMIN`) stays strictly
+  in `echo-lock` and its watcher unit; the Echo app and engine never run as root.
 - **Your files.** The engine sees an empty home, `/run` and `/tmp`, and a
   read-only system, and can't reach abstract sockets. It can write its own settings folder, the staging folder,
   the download folder and the film library. It can't see your keys, settings,
@@ -51,11 +43,11 @@ prints. `bin/uninstall-system` takes it all out again. It installs:
   the system bus or services on this machine or your own networks. A folder on a
   drive under `/media`, `/mnt` or `/run/media` means **the whole drive**, so
   that ejecting, replugging and moving films keep working.
-- **Changing folders.** `bin/install-system` writes the folders into root's
+- **Changing folders (no terminal needed).** `bin/install-system` writes the folders into root's
   unit after checking them. After changing `downloadDir`, `moviesDir` or `mount`,
-  restart Echo: it says the engine isn't allowed there and offers "Allow
-  folders", which runs the installer again (as does `echo-torrent update --finish`,
-  or `bin/install-system` from the source). Folders in
+  restart Echo: it says the engine isn't allowed there and offers the in-app
+  "Allow folders" button (or "Finish update" after an update), which runs the
+  installer through polkit. Folders in
   a hidden folder of your home, reached through a link, or elsewhere than your
   home or `/media`, `/mnt`, `/run/media`, `/srv` are refused.
 - **No freeze on exFAT.** Drives without sparse files get a big file written
@@ -149,3 +141,18 @@ Before anything runs as root, "Finish update" checks the downloaded system
 files against the signed release again, runs exactly the bytes it checked, and
 `bin/install-system` shows how each root-owned file would change before it asks.
 
+## Removing it
+
+`bin/remove-system`, run as root by `bin/uninstall` and by the package's
+`pre_remove`, stops Echo's services and helpers and removes what is root's. It
+goes by name: units and drop-ins under `/etc/systemd/system` and
+`/run/systemd/system`, polkit rules and NetworkManager scripts with
+`echo-torrent` in their names, `/etc/echo-torrent`, `/run/echo-torrent*`,
+`/var/lib/echo-torrent`, `/usr/lib/echo-torrent/engine-lock` and nftables
+tables named `echo_torrent*`. A new root-side file named that way needs nothing
+more.
+
+A root-side file that is the same for every user belongs to the install
+instead: `share/system/echo-lock` goes to `lib/echo-torrent/`,
+`share/system/*.service` and `*.timer` to `lib/systemd/system/`, and `*.policy`
+to polkit's actions (`CMakeLists.txt`).

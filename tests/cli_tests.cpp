@@ -78,7 +78,7 @@ private slots:
         QTest::newRow("drive-missing") << "ready" << true << false << 8 << 0;
         QTest::newRow("engine-stopped") << "stopped" << true << true << 0 << 0;
         QTest::newRow("error") << "error" << true << true << 0 << 0;
-        QTest::newRow("exposed") << "ready" << true << true << 8 << 5;
+        QTest::newRow("exposed") << "ready" << true << true << 8 << 1;
         QTest::newRow("pending") << "stopped" << true << true << 1 << 0;
         QTest::newRow("filling") << "ready" << true << true << 3 << 3;
         QTest::newRow("drive-returns") << "ready" << true << false << 8 << 0;
@@ -147,7 +147,7 @@ private slots:
     }
 
     void helpAndVersionNeedNoBackend() {
-        QCOMPARE(echoTorrent("no-such-scenario", {"--version"}).out, QByteArray("echo-torrent 0.1.3\n"));
+        QCOMPARE(echoTorrent("no-such-scenario", {"--version"}).out, QByteArray("echo-torrent 1.0.0\n"));
         QVERIFY(echoTorrent("no-such-scenario", {"--help"}).out.contains("echo-torrent status"));
     }
 

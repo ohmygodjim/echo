@@ -1,0 +1,49 @@
+pkgbase = echo-torrent
+	pkgdesc = Torrent app and bar widget with its own Transmission engine, locked to your VPN
+	pkgver = 1.0.0
+	pkgrel = 1
+	url = https://github.com/ohmygodjim/echo
+	install = echo-torrent.install
+	arch = x86_64
+	license = MIT
+	license = GPL-2.0-only OR GPL-3.0-only
+	makedepends = cmake
+	makedepends = git
+	makedepends = openssh
+	makedepends = pkgconf
+	depends = bubblewrap
+	depends = curl
+	depends = diffutils
+	depends = git
+	depends = glibc
+	depends = hicolor-icon-theme
+	depends = iproute2
+	depends = jq
+	depends = libevent>=2.1.13
+	depends = libgcc
+	depends = libstdc++
+	depends = nftables
+	depends = openssl
+	depends = polkit
+	depends = python
+	depends = qt6-base
+	depends = qt6-declarative
+	depends = qt6-svg
+	depends = sudo
+	depends = systemd>=257
+	depends = udisks2
+	depends = wireguard-tools
+	depends = xdg-utils
+	optdepends = ffmpeg: resolution and Dolby Vision in the names of finished films
+	optdepends = quickshell: the bar widget
+	optdepends = networkmanager: connecting the VPN from Echo, and restarting the engine when it returns
+	optdepends = xdg-desktop-portal: the file and folder pickers
+	optdepends = nordvpn-bin: connect NordVPN from Echo (AUR)
+	optdepends = mullvad-vpn: connect Mullvad from Echo
+	optdepends = proton-vpn-cli: connect Proton VPN from Echo
+	source = echo::git+https://github.com/ohmygodjim/echo.git#tag=v1.0.0
+	source = https://github.com/transmission/transmission/releases/download/4.1.5/transmission-4.1.5.tar.xz
+	sha256sums = SKIP
+	sha256sums = 187b86e72850fad36d0cc29ec8a7e7983668c497c674c09247be881efe386105
+
+pkgname = echo-torrent

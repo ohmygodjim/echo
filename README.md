@@ -5,44 +5,56 @@
 <h1 align="center">Echo</h1>
 
 <p align="center">
-An early torrent app and bar widget for <a href="https://omarchy.org">Omarchy</a>, with Transmission's engine built in and held to the VPN.<br>
-Built around one personal setup: Surfshark over WireGuard, an exFAT drive and a Jellyfin film library.
+A Linux torrent app whose engine stays locked to your VPN.<br>
+Transmission's engine is built in, bound to your chosen tunnel, and held behind a firewall lock. Works on Linux desktops with WireGuard, OpenVPN, NordVPN, Surfshark, Mullvad, Proton VPN and custom tunnels.
 </p>
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.png">
-  <img src="docs/screenshots/hero-dark.png" alt="Echo's window: a list of downloading, seeding, paused and queued torrents, following the desktop theme">
+  <img src="docs/screenshots/hero-dark.png" alt="Echo's window: a list of downloading, seeding, paused and queued torrents">
 </picture>
 
 <p align="center"><sub>Every screenshot here uses Echo's built-in demo data.</sub></p>
 
 ## What it does
 
-- **Its own engine.** Builds and runs Transmission 4.1.5 as `echo-torrent-engine`. No Transmission package is needed.
-- **Locked to the VPN.** The kernel drops any engine packet that isn't on the tunnel.
-- **Follows your Omarchy theme**, in the window and in the bar.
-- **Bar widget** with speeds, pause and resume, eject and a way into the app.
-- **Names finished films** as `Title (year) (2160p) (DV)` and keeps seeding. When unsure it asks first. Every rename can be undone, and one switch turns it off.
-- **Move to Movies** files a finished film into your library and carries on seeding.
-- **Safe eject.** Pauses what is on the drive, unmounts it and says when it is safe to unplug.
-- **No freeze on exFAT.** Space for a file is written out before the download starts.
-- **Updates on request**, for Echo and for the engine.
+- **Built-in engine.** Runs Transmission 4.1.5 as `echo-torrent-engine`. No separate Transmission package is needed.
+- **Layered VPN and firewall lock.** The engine is bound to your chosen tunnel and held behind an nftables firewall lock. IPv6 is blocked, and non-public/split tunnels and Tailscale without an exit node are refused.
+- **First-run setup.** Choose your VPN tunnel and download folder from the window with no hand-edited config files.
+- **Themes, tray and bar widgets.** Ships with built-in dark and light themes following your desktop setting, a system tray icon (`echo-torrent tray`), and a standalone Quickshell bar widget; on Omarchy it also follows the active theme live and ships an Omarchy bar widget (`echotorrent.bar`).
+- **Optional film organisation.** Auto-rename finished films as `Title (year) (2160p) (DV)` and move them into a library while keeping them seeding, with Undo on every rename. Off by default for new installs.
+- **Removable and exFAT drives.** Safe eject and non-blocking exFAT pre-fill appear only when you use a removable or exFAT drive.
+- **Signed updates on request.** Checks for newer Echo and engine releases and verifies signatures before installing.
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/first-run-light.png">
+  <img src="docs/screenshots/first-run-dark.png" alt="Echo's first-run setup card for choosing a VPN tunnel and download folder">
+</picture><br>
+<sub>First-run setup: pick a VPN tunnel and download folder</sub>
+</p>
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/vpn-off.png" alt="The VPN is off: torrents are held back and a button offers to connect"></td>
+<td width="50%"><img src="docs/screenshots/vpn-notraffic.png" alt="The VPN tunnel is up with no traffic allowed through the lock"></td>
+</tr>
+<tr>
+<td align="center"><sub>VPN off: nothing moves</sub></td>
+<td align="center"><sub>Tunnel warning: no traffic leaves when the lock cannot verify the path</sub></td>
+</tr>
+</table>
 
 <table>
 <tr>
 <td width="50%"><img src="docs/screenshots/filling.png" alt="A torrent preparing drive space while another downloads"></td>
-<td width="50%"><img src="docs/screenshots/vpn-off.png" alt="The VPN is off: torrents are held back and a button offers to connect"></td>
+<td width="50%"><img src="docs/screenshots/renamed.png" alt="A film renamed automatically, with Undo in a strip above the list"></td>
 </tr>
 <tr>
 <td align="center"><sub>Preparing space on an exFAT drive</sub></td>
-<td align="center"><sub>VPN off: nothing moves</sub></td>
+<td align="center"><sub>Optional film rename with Undo</sub></td>
 </tr>
 </table>
-
-<p align="center">
-<img src="docs/screenshots/renamed.png" alt="A film renamed automatically, with Undo in a strip above the list and in the inspector"><br>
-<sub>Film renamed automatically, with Undo in the strip and inspector</sub>
-</p>
 
 <p align="center">
 <picture>
@@ -52,123 +64,155 @@ Built around one personal setup: Surfshark over WireGuard, an exFAT drive and a 
 <sub>Bar widget popup, following the desktop theme</sub>
 </p>
 
-## Before you install: what you have to adapt
+## Supported VPNs
 
-Echo expects one particular VPN setup. It will probably build elsewhere, but **nothing will download unless a network interface called `surfshark0` exists with the address `10.14.0.2`**. Echo doesn't set up a VPN: that is yours to do.
+Echo works with WireGuard, OpenVPN (`ovpn`/`tun`), NordVPN, Surfshark, Mullvad, Proton VPN, and NetworkManager tunnels.
 
-To use another tunnel, change these and rebuild:
+**NordVPN support has been verified against a simulated tunnel, and has not yet been tested on a real NordVPN account.**
 
-| Where | What |
-|---|---|
-| `src/enginepolicy.h` | `kVpnInterface` (`surfshark0`) and `kBindV4` (`10.14.0.2`) |
-| `share/system/echo-torrent-engine.service.in` | `RestrictNetworkInterfaces=surfshark0`, and `10.14.0.2/32` in `IPAddressDeny` |
-| `share/system/90-echo-torrent-engine` | the interface name, which NetworkManager must report as up |
-| `share/system/resolv.conf` | the VPN's name servers |
-| `bin/install-system` | the `# From surfshark0, …` line it looks for |
+## Install
 
-The "Connect Surfshark" button runs a command of your own, off until you set it in `~/.config/echo-torrent/echo-torrent.json`:
+Echo runs on Arch and Arch-based systems (Omarchy, CachyOS) with systemd 257 and
+Linux 6.12 or newer. It is a source package: your machine builds it.
 
-```json
-{
-  "vpnConnectCommand": ["/usr/bin/nmcli", "connection", "up", "surfshark0"]
-}
+```sh
+paru -S echo-torrent        # or: yay -S echo-torrent
 ```
 
-The first item is a program's full path, the rest are its arguments; no shell is involved. `vpnStateFile`, also optional, is a JSON file of the shape `{"last": {"location": "…"}}` whose location is shown beside the VPN light. Restart Echo after a change. The tunnel is assumed to carry IPv4 only.
+Without an AUR helper:
+
+```sh
+sudo pacman -S --needed base-devel git
+git clone https://aur.archlinux.org/echo-torrent.git
+cd echo-torrent
+makepkg -si
+```
+
+Installing starts nothing and unlocks nothing. Then, as yourself:
+
+1. Connect your VPN.
+2. Open **Echo** from your launcher and finish the setup card (one password
+   locks the VPN, grants folder access, and starts the engine).
+
+`ffmpeg` (film names with resolution) is optional.
+
+### Bar widget or tray icon
+
+**Omarchy:**
+
+```sh
+mkdir -p ~/.config/omarchy/plugins
+cp -r /usr/share/echo-torrent/widget/echotorrent.bar ~/.config/omarchy/plugins/
+omarchy plugin enable echotorrent.bar
+omarchy bar put echotorrent.bar --section right
+```
+
+**Your own Quickshell bar** (needs `quickshell`): copy
+`/usr/share/echo-torrent/widget/core` and
+`/usr/share/echo-torrent/widget/quickshell` side by side into your
+configuration, `import` the `quickshell` folder and add `EchoBarItem {}`.
+
+**Any bar with a tray** (Waybar, Noctalia, KDE):
+
+```sh
+systemctl --user enable --now echo-torrent-tray.service
+```
+
+On a compositor that doesn't start `graphical-session.target`, run
+`echo-torrent tray` from its autostart instead.
+
+### From source
+
+Needs `base-devel cmake ninja pkgconf git openssh gnupg python`.
+
+```sh
+git clone https://github.com/ohmygodjim/echo.git
+cd echo
+bin/build
+cmake --install build --prefix ~/.local
+systemctl --user daemon-reload
+```
+
+Then open Echo and finish the setup card, as above. The widgets are in
+`~/.local/share/echo-torrent/widget`.
+
+To preview Echo with invented demo data and nothing installed:
+
+```bash
+ECHO_APP_FAKE=first-run-one ./build/echo-torrent
+```
+
+## Update
+
+**Package:** Echo tells you when there is a newer version and never installs
+updates itself. Update it like any other package:
+
+```sh
+paru -Syu echo-torrent
+```
+
+A running engine keeps the old version until restarted. Open Echo again and, if
+it says **Finish update**, click it: it restarts the engine, and asks for your
+password only if the root-owned files changed. Copy your bar widget again.
+Security fixes for the engine arrive with the package; after a system upgrade
+that says the engine needs rebuilding, run `paru -S --rebuild echo-torrent`.
+
+**From source:** take updates from Echo's Updates button, or with
+`echo-torrent update --install echo`; only releases signed with Echo's key are
+accepted. Then **Finish update** if asked. With a prefix you can't write to,
+such as `/usr/local`, pull, build and `sudo cmake --install build` yourself.
+
+## Uninstall
+
+**Package:**
+
+```sh
+rm -rf ~/.config/omarchy/plugins/echotorrent.bar   # if you added the widget
+systemctl --user disable --now echo-torrent-tray.service   # if you enabled it
+sudo pacman -Rs echo-torrent
+```
+
+This stops the engine and removes its services, rules and firewall table.
+
+**From source**, in your checkout:
+
+```sh
+bin/uninstall                      # add --prefix FOLDER if it wasn't ~/.local
+```
+
+Either way your downloads, settings and torrent list stay. To remove settings
+and the list too: `bin/uninstall --settings`, or for the package
+
+```sh
+rm -rf ~/.config/echo-torrent ~/.local/state/echo-torrent ~/.cache/echo-torrent
+```
+
+## How the VPN lock works
+
+The engine runs as a system service bound to the single tunnel interface you approved, behind a firewall lock. If the VPN drops, the engine stays open so you can manage the list, but no torrent packet leaves. It cannot reach your own machine or local network, and it sees only the folders you gave it.
+
+- **IPv6 is always blocked in 1.0.**
+- **Update checks and update downloads use your normal connection**, not the VPN tunnel.
+- **Root password** is asked during setup, for each newly approved VPN tunnel, and when widening folder access. It is never asked for reconnects or when switching between already-approved VPNs.
+
+[More detail on how it works](docs/how-it-works.md).
 
 ## Requirements
 
-- Omarchy (Arch Linux with Hyprland), with NetworkManager, systemd 257 or newer, polkit and udisks
+- Linux desktop with NetworkManager, systemd 257 or newer, nftables, polkit and udisks
 - Linux 6.12 or newer (Landlock)
 - Qt 6.10 or newer: `qt6-base`, `qt6-declarative`, `qt6-svg`
 - `curl`, `openssl`, `libevent` 2.1.13 or newer
 - `bubblewrap` 0.10 or newer, `ffmpeg`, `jq`, `xdg-utils`
-- `nftables`, `iproute2` and `wireguard-tools` (`wg`), for the engine's second lock
+- `nftables` and `iproute2`, for the engine's second lock
 - To build and update: `base-devel`, `cmake`, `git`, `gnupg`, `openssh` (`ssh-keygen` checks release signatures), `python`
-
-## Build and install
-
-To look around first, with invented data and nothing installed:
-
-```bash
-git clone https://github.com/ohmygodjim/echo.git
-cd echo
-bin/build
-ECHO_APP_FAKE=normal ./build/echo-torrent
-```
-
-The first build fetches Transmission at a pinned commit and compiles it, which takes a few minutes. To install:
-
-```bash
-cmake --install build --prefix ~/.local
-systemctl --user daemon-reload
-bin/install-system
-```
-
-`bin/install-system` lists what it will write as root, then asks. `--dry-run` only prints. [What it installs](docs/how-it-works.md).
-
-The bar widget needs `echo-torrent` on your `PATH`:
-
-```sh
-mkdir -p ~/.config/omarchy/plugins
-cp -r widget/echotorrent.bar ~/.config/omarchy/plugins/
-omarchy bar put echotorrent.bar --section right
-```
-
-## First run
-
-1. Connect the VPN.
-2. Open Echo from the launcher. The engine is **not started at boot** (on purpose): start it from the window. `bin/install-system --enable` changes that.
-3. Add a magnet link or a `.torrent` file. Echo's launcher entry handles both.
-
-Downloads go to `~/Downloads`. To use a drive, set `downloadDir`, `moviesDir` or `mount` in `~/.config/echo-torrent/echo-torrent.json`, then restart Echo and choose "Allow folders". The engine gets the **whole drive**.
-
-## The VPN lock, in plain words
-
-The engine runs as a system service that is allowed to use one network interface, the VPN's. If the VPN drops, the engine keeps running so you can still manage the list, but no packet leaves. If something else takes the VPN's place, Echo stops the engine and says why. It also can't reach your own machine or local network, and it sees only the folders it was given.
-
-The lock covers torrent traffic only. **Update checks and update downloads use your normal connection.** [The details](docs/how-it-works.md).
-
-## Updates
-
-Echo looks for a newer Echo or engine at most once a day (you can switch that off), and installs nothing until you ask. Transmission's security fixes do **not** arrive with `pacman`, so take engine updates when they are offered.
-
-An Echo update is accepted only if it is a tag signed with the key in `share/echo-release.pub`. Releases are signed from 0.1.3, the first public version, and are source only: your machine builds them. Take one from the Updates button, or with `echo-torrent update --install echo`; if it changed the root-owned files, `echo-torrent update --finish` installs those.
-
-To update by hand instead, from your checkout:
-
-```bash
-git pull
-bin/build
-cmake --install build --prefix ~/.local
-systemctl --user daemon-reload
-bin/install-system
-cp -r widget/echotorrent.bar ~/.config/omarchy/plugins/
-```
-
-## Uninstall
-
-Close Echo's window, then, from your checkout:
-
-```bash
-omarchy plugin disable echotorrent.bar
-bin/uninstall-system
-xargs -d '\n' rm -f -- < build/install_manifest.txt
-rm -r ~/.config/omarchy/plugins/echotorrent.bar
-systemctl --user daemon-reload
-```
-
-The second line removes the root-owned parts and stops the engine and the helper, the third the app's own files. Your settings (`~/.config/echo-torrent`) and downloads are left alone.
 
 ## Limits
 
-- Built around one setup (`surfshark0` over WireGuard). Early version (0.1.3), tried on that setup only; support for other VPN setups is planned for 1.0.
+- Echo 1.0 targets Linux desktops with systemd 257+, nftables, and Landlock (Linux 6.12+).
 - The programs and files are named `echo-torrent`; the bar widget is `echotorrent.bar`.
-- The interface is in English only.
-- The VPN lock doesn't protect against programs with admin rights (`root` / `CAP_NET_ADMIN`): they can change the lock, or set up an interface the engine takes for the tunnel.
-- Automatic recovery after sleep (suspend/resume) is not confirmed yet.
-
-Not affiliated with the Transmission project or Omarchy.
+- The interface is in English.
+- Not affiliated with Transmission, NordVPN, or Omarchy.
 
 ## Licence and credits
 

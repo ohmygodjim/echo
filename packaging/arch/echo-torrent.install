@@ -1,0 +1,36 @@
+# Installing starts, enables and unlocks nothing: each user sets Echo up
+# themself, from their own account.
+
+post_install() {
+  cat <<'MSG'
+==> Echo is installed. Nothing was started. To set it up, as yourself:
+      1. Connect your VPN and open Echo from your launcher.
+      2. Follow the setup card to approve your VPN and allow folders (one password).
+    The bar widgets are in /usr/share/echo-torrent/widget, and for bars with a
+    tray: systemctl --user enable --now echo-torrent-tray.service
+MSG
+}
+
+post_upgrade() {
+  cat <<'MSG'
+==> A running Echo keeps the old version until restarted. As yourself, close
+    and open its window, and choose "Finish update" if it shows it.
+    If you copied the bar widget, copy it again from
+    /usr/share/echo-torrent/widget.
+MSG
+}
+
+pre_remove() {
+  # Stops the engine and the helpers, and takes away everything set up as root.
+  /usr/lib/echo-torrent/remove-system || true
+}
+
+post_remove() {
+  cat <<'MSG'
+==> Echo's services, rules and firewall table are gone. Your downloads, and each
+    user's settings and torrent list, stay. To remove those too, as yourself:
+      rm -rf ~/.config/echo-torrent ~/.local/state/echo-torrent ~/.cache/echo-torrent
+    A bar widget you copied is yours to remove:
+      rm -rf ~/.config/omarchy/plugins/echotorrent.bar
+MSG
+}

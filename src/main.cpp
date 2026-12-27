@@ -20,6 +20,7 @@
 #include "singleinstance.h"
 #include "theme.h"
 #include "translator.h"
+#include "tray.h"
 #include "updater.h"
 
 Q_IMPORT_QML_PLUGIN(EchoTorrentPlugin)
@@ -28,7 +29,7 @@ namespace {
 
 void describe(QCoreApplication &app) {
     app.setApplicationName("echo-torrent");
-    app.setApplicationVersion("0.1.3");
+    app.setApplicationVersion("1.0.0");
 }
 
 // Hidden, minimised, or no longer drawn by the compositor.
@@ -56,6 +57,8 @@ int main(int argc, char *argv[]) {
         return confineAndExec(argv + 2);
     if (argc > 1 && qstrcmp(argv[1], "update") == 0)
         return runUpdateCommand(argc, argv);
+    if (argc > 1 && qstrcmp(argv[1], "tray") == 0)
+        return EchoTray::runStandalone(argc, argv);
     QStringList arguments;
     for (int i = 1; i < argc; ++i)
         arguments << QString::fromLocal8Bit(argv[i]);
@@ -75,6 +78,7 @@ int main(int argc, char *argv[]) {
         auto backend = createBackend(&error, true);
         const bool needsBackend = command.kind != Command::Help && command.kind != Command::Version
             && command.kind != Command::Invalid && command.kind != Command::EngineCheck
+            && command.kind != Command::SelfTest
             && command.kind != Command::Prepare;
         if (!backend && needsBackend) {
             err << error << Qt::endl;

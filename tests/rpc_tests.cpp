@@ -208,37 +208,6 @@ private slots:
         QCOMPARE(ready.size(), 1);
     }
 
-    void saysWhyItsLockStoppedIt() {
-        QTemporaryDir dir;
-        QDir(dir.path()).mkdir("dl");
-        RpcOptions options = throwawayOptions(dir.path());
-        options.commandLine = true;
-        options.lockStopped = dir.filePath("stopped");
-        QVERIFY(write(options.lockStopped, "vpn-changed\n"));
-        Session session(std::make_unique<RpcBackend>(options));
-        QSignalSpy ready(session.backend(), &Backend::ready);
-        session.start();
-        QTRY_COMPARE(ready.size(), 1);
-        QCOMPARE(session.engine.state(), Engine::Stopped);
-        QCOMPARE(session.engine.stateText(),
-                 QString("Echo stopped because the VPN connection changed. Press Start Engine to check it again."));
-    }
-
-    void saysThatItsLockWasStuck() {
-        QTemporaryDir dir;
-        QDir(dir.path()).mkdir("dl");
-        RpcOptions options = throwawayOptions(dir.path());
-        options.commandLine = true;
-        options.lockStopped = dir.filePath("stopped");
-        QVERIFY(write(options.lockStopped, "lock-stuck\n"));
-        Session session(std::make_unique<RpcBackend>(options));
-        QSignalSpy ready(session.backend(), &Backend::ready);
-        session.start();
-        QTRY_COMPARE(ready.size(), 1);
-        QCOMPARE(session.engine.stateText(),
-                 QString("Echo stopped because it couldn't check its VPN lock. Press Start Engine to try again."));
-    }
-
     void judgesASilentDaemon() {
         RpcBackend::Signs s;
         QCOMPARE(RpcBackend::judge(s, 60000), Engine::Stopped);
@@ -565,7 +534,7 @@ private slots:
         QVERIFY(daemon.listen(options.socketPath));
         auto session = connected(options);
         QTRY_COMPARE(session->torrents.count(), 1);
-        QVERIFY(session->engine.stateText().contains("echo-torrent.json"));
+        QVERIFY(session->engine.stateText().contains("could not read its settings file"));
         Spy spy(*session);
         session->engine.addMagnet("magnet:?xt=urn:btih:" + QString(40, 'b'));
         QTRY_COMPARE(spy.actions.size(), 1);
@@ -796,6 +765,122 @@ private slots:
             QVERIFY2(spy.ok(), qPrintable(spy.message()));
         QCOMPARE(QFileInfo::exists(film), !goes);
         QVERIFY(QFileInfo(options.moviesDir).isDir() && QFileInfo(options.downloadDir).isDir());
+    }
+
+    // The details are headed as the row is: by the folder a single film went to.
+    void headsTheDetailsWithAFiledFilmsName() {
+        QTemporaryDir dir;
+        const RpcOptions base = throwawayOptions(dir.path());
+        Library library{{done(base.moviesDir + "/A Film (2019)", "a.mkv", {"a.mkv"})}};
+        StandIn daemon;
+        daemon.answer = [&](const StandIn::Request &r) { return library(r); };
+        QVERIFY(daemon.listen(base.socketPath));
+        RpcOptions options = base;
+        watch(options);
+        auto session = connected(options);
+        QTRY_COMPARE(session->torrents.count(), 1);
+        session->details.setHash(hash());
+        QTRY_COMPARE(session->details.info().value("name").toString(), QString("A Film (2019)"));
+        QCOMPARE(session->torrents.get(hash()).value("name").toString(), QString("A Film (2019)"));
+    }
+
+    // The helper has no window: the open one says what it sent.
+    void saysWhatTheHelperAdded() {
+        QTemporaryDir dir;
+        RpcOptions options = throwawayOptions(dir.path());
+        QDir().mkpath(options.downloadDir);
+        auto engine = watch(options);
+        engine->tie = Probe::Tie::Unknown; // so the window holds it
+        engine->read = false;
+        Library library;
+        StandIn daemon;
+        daemon.answer = [&](const StandIn::Request &r) { return library(r); };
+        QVERIFY(daemon.listen(options.socketPath));
+        auto session = connected(options);
+        QTRY_COMPARE(session->engine.state(), Engine::Ready);
+        session->engine.addMagnet("magnet:?xt=urn:btih:" + hash() + "&dn=x");
+        QTRY_COMPARE(PendingList::read(options.configDir).size(), 1);
+        Spy spy(*session);
+        // As the helper does: sends it, then takes it off the list.
+        library.torrents = {row("x", 100)};
+        QVERIFY(PendingList::update(options.configDir, [](QList<PendingList::Entry> &list) { list.clear(); }));
+        QTRY_COMPARE(spy.actions.size(), 1);
+        QCOMPARE(spy.actions.first().at(0).toString(), QString("add"));
+        QVERIFY(spy.ok());
+        QCOMPARE(spy.message(), QString("Added x"));
+    }
+
+    // A v2-only link has no hash of its own to remove it by until the engine
+    // names it, so the removal waits for that.
+    void removingWhatIsStillOnItsWayWaits_data() {
+        QTest::addColumn<bool>("elsewhere");
+        QTest::addColumn<bool>("gone");
+        QTest::newRow("being sent here") << false << false;
+        QTest::newRow("another process is sending") << true << false;
+        QTest::newRow("another process sent it") << true << true;
+    }
+    void removingWhatIsStillOnItsWayWaits() {
+        QFETCH(bool, elsewhere);
+        QFETCH(bool, gone);
+        QTemporaryDir dir;
+        RpcOptions options = throwawayOptions(dir.path());
+        QDir().mkpath(options.downloadDir);
+        auto engine = watch(options);
+        if (elsewhere) {
+            engine->tie = Probe::Tie::Unknown;
+            engine->read = false;
+        }
+        Library library;
+        StandIn daemon;
+        daemon.answer = [&](const StandIn::Request &r) {
+            if (r.method == "torrent_add") {
+                library.torrents = {row("x", 100)};
+                return StandIn::result(r, {{"torrent_added", row("x", 100)}});
+            }
+            if (r.method == "torrent_remove")
+                library.torrents.clear();
+            return library(r);
+        };
+        QVERIFY(daemon.listen(options.socketPath));
+        auto owned = std::make_unique<RpcBackend>(options);
+        RpcBackend *backend = owned.get();
+        Session session(std::move(owned));
+        session.start();
+        QTRY_VERIFY(session.isReady());
+        QTRY_COMPARE(session.engine.state(), Engine::Ready);
+        const QString magnet = "magnet:?xt=urn:btmh:1220" + QString(64, 'b') + "&dn=x";
+        std::shared_ptr<void> claim;
+        if (elsewhere) {
+            session.engine.addMagnet(magnet); // held, since nothing is tied
+            claim = PendingList::claim(options.configDir);
+            QVERIFY(claim);
+        }
+        Spy spy(session);
+        if (!elsewhere)
+            session.engine.addMagnet(magnet);
+        backend->remove("pending-1", false);
+        for (const QList<QVariant> &action : std::as_const(spy.actions))
+            QVERIFY(action.at(0).toString() != "remove");
+        // Sent by the other one: which torrent it became can't be told.
+        if (gone) {
+            QVERIFY(PendingList::update(options.configDir, [](QList<PendingList::Entry> &list) { list.clear(); }));
+            claim.reset();
+            QTRY_VERIFY_WITH_TIMEOUT(std::any_of(spy.actions.cbegin(), spy.actions.cend(), [](const QList<QVariant> &a) {
+                return a.at(0).toString() == "remove" && !a.at(1).toBool();
+            }), 8000);
+            return;
+        }
+        claim.reset();
+        const auto removed = [&] {
+            for (const QList<QVariant> &action : std::as_const(spy.actions))
+                if (action.at(0).toString() == "remove")
+                    return action.at(1).toBool();
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(removed(), 8000);
+        QCOMPARE(daemon.count("torrent_remove"), elsewhere ? 0 : 1);
+        QTRY_COMPARE(session.torrents.count(), 0);
+        QVERIFY(PendingList::read(options.configDir).isEmpty());
     }
 
     // The only way a folder gets on that record.
@@ -1498,6 +1583,74 @@ private slots:
         QTRY_COMPARE(spy.actions.size(), 1);
         QVERIFY(!spy.ok());
         QVERIFY(spy.actions.first().at(2).toString().contains("vpnConnectCommand"));
+    }
+
+    void brokenConfigBackupAndSafeDefaults() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString cfgPath = dir.filePath("echo-torrent.json");
+
+        // First corrupt file -> backed up to echo-torrent.json.broken
+        QVERIFY(write(cfgPath, "{bad json 1"));
+        const QString firstBackup = RpcOptions::backupBrokenConfig(dir.path());
+        QCOMPARE(firstBackup, QString("echo-torrent.json.broken"));
+        QVERIFY(QFileInfo::exists(dir.filePath("echo-torrent.json.broken")));
+        QVERIFY(!QFileInfo::exists(cfgPath));
+
+        // Second corrupt file -> backed up to echo-torrent.json.broken.1 without overwriting .broken
+        QVERIFY(write(cfgPath, "{bad json 2"));
+        const QString secondBackup = RpcOptions::backupBrokenConfig(dir.path());
+        QCOMPARE(secondBackup, QString("echo-torrent.json.broken.1"));
+        QVERIFY(QFileInfo::exists(dir.filePath("echo-torrent.json.broken.1")));
+
+        QFile f1(dir.filePath("echo-torrent.json.broken"));
+        QVERIFY(f1.open(QIODevice::ReadOnly));
+        QCOMPARE(f1.readAll(), QByteArray("{bad json 1"));
+
+        QFile f2(dir.filePath("echo-torrent.json.broken.1"));
+        QVERIFY(f2.open(QIODevice::ReadOnly));
+        QCOMPARE(f2.readAll(), QByteArray("{bad json 2"));
+
+        // Safe defaults on damaged config via RpcOptions::fromEnvironment()
+        QVERIFY(write(cfgPath, "{bad json 3"));
+        qputenv("ECHO_APP_CONFIG_DIR", dir.path().toUtf8());
+        const RpcOptions options = RpcOptions::fromEnvironment(false);
+        qunsetenv("ECHO_APP_CONFIG_DIR");
+        QVERIFY(options.configBroken);
+        QCOMPARE(options.configBackupName, QString("echo-torrent.json.broken.2"));
+        QVERIFY(!options.filmsEnabled);
+        QVERIFY(options.filmsOff);
+    }
+
+    void diskFullErrorMapping() {
+        QVERIFY(RpcBackend::isDiskFullError("Write failed: No space left on device"));
+        QVERIFY(RpcBackend::isDiskFullError("ENOSPC"));
+        QVERIFY(RpcBackend::isDiskFullError("error (errno 28)"));
+        QVERIFY(!RpcBackend::isDiskFullError("Tracker timeout"));
+
+        QCOMPARE(RpcBackend::diskFullRowText(),
+                 QStringLiteral("Drive is full — free space, then resume"));
+        QCOMPARE(RpcBackend::diskFullBannerText("Downloads"),
+                 QStringLiteral("Downloads is full, so downloading paused. Free space or pick another folder"));
+        QCOMPARE(RpcBackend::diskFullBannerText(""),
+                 QStringLiteral("Your download drive is full, so downloading paused. Free space or pick another folder"));
+
+        // Verify end-to-end mapping from Transmission RPC error_string
+        QTemporaryDir dir;
+        QDir(dir.path()).mkdir("dl");
+        RpcOptions options = throwawayOptions(dir.path());
+        watch(options);
+        QJsonObject fullRow = row("BigFilm", 100);
+        fullRow.insert("error", 3);
+        fullRow.insert("error_string", "Write failed: No space left on device");
+        Library library{{fullRow}};
+        StandIn daemon;
+        daemon.answer = [&](const StandIn::Request &r) { return library(r); };
+        QVERIFY(daemon.listen(options.socketPath));
+        auto session = connected(options);
+        QTRY_COMPARE(session->torrents.count(), 1);
+        QCOMPARE(session->torrents.at(0).value("errorText").toString(),
+                 QStringLiteral("Drive is full — free space, then resume"));
     }
 };
 

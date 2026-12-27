@@ -1,0 +1,19 @@
+# Watches links, addresses, routes, rules, nftables tables and mounts, and keeps
+# each user's lock on the VPN they approved (echo-lock reconcile): stops the
+# engine when its tunnel or table goes, follows a tunnel made anew, and shuts
+# the engine in when something else takes the tunnel's name.
+[Unit]
+Description=Keeps Echo's torrent engines to their VPN
+# Never given up on: the engines can't run while it is down.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/lib/echo-torrent/echo-lock watch
+Restart=always
+RestartSec=1
+SyslogIdentifier=echo-torrent-watch
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

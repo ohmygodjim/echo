@@ -33,6 +33,7 @@ QtObject {
     // False until a check has had an answer, so nothing claims to be current.
     readonly property bool checked: bridge.backend ? Boolean(bridge.backend["checked"]) : false
     readonly property bool autoCheck: bridge.backend ? Boolean(bridge.backend["enabled"]) : true
+    readonly property bool packaged: bridge.backend ? Boolean(bridge.backend["packaged"]) : false
 
     function setAutoCheck(value) {
         if (bridge.backend)

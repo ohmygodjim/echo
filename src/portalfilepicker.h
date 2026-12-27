@@ -17,11 +17,14 @@ public:
     ~PortalFilePicker() override;
 
     void openTorrent() override;
+    void openFolder() override;
 
 private slots:
     void handleResponse(uint response, const QVariantMap &results);
 
 private:
+    void open(bool folder);
+    bool m_folder = false;
     bool connectToRequestPath(const QString &path);
     void clearPending();
     // Best-effort Close of the pending portal request, if there is one.

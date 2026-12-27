@@ -1,0 +1,104 @@
+#!/bin/bash
+# Takes away everything Echo ever set up as root, and stops it: its services
+# (every user's), system units and drop-ins, polkit rules, the NetworkManager
+# script, /etc/echo-torrent, its runtime folders and its nftables tables.
+# Users' settings, torrent lists and downloads are not touched. The app's own
+# files are left to whatever installed them: a package (whose pre_remove runs
+# this) or bin/uninstall. Running it again is harmless.
+#
+# What it takes is told by name, "echo-torrent" in these folders, so that a new
+# file of Echo's needs no line here.
+#
+#   remove-system            as root
+#
+# DESTDIR=folder removes from below that folder, without root or systemd.
+set -uo pipefail
+
+dest="${DESTDIR:-}"
+[[ $EUID -eq 0 || -n $dest ]] || { echo "remove-system: run it as root" >&2; exit 1; }
+left=0
+shopt -s nullglob
+
+# The users Echo was set up for (their units say so) and those logged in.
+users() {
+  local unit name
+  for unit in "$dest"/etc/systemd/system/echo-torrent-engine.service "$dest"/etc/systemd/system/echo-torrent-engine@*.service; do
+    [[ ! -f $unit ]] || sed -n 's/^User=//p' "$unit"
+  done
+  for unit in "$dest"/etc/systemd/system/*.wants/echo-torrent-engine@?*.service; do
+    name="${unit##*@}"
+    echo "${name%.service}"
+  done
+  [[ -n $dest ]] || loginctl list-users --no-legend 2>/dev/null | awk '{ print $2 }'
+}
+
+if [[ -z $dest ]]; then
+  # Each user's helper and tray: stopped and no longer enabled.
+  for user in $(users | grep -E '^[^-.@%][^@%/ ]*$' | sort -u); do
+    id -u -- "$user" >/dev/null 2>&1 || continue
+    [[ $user != root ]] || continue
+    if systemctl --user -M "$user@" show-environment >/dev/null 2>&1; then
+      for unit in echo-torrent-prepare.service echo-torrent-tray.service echo-torrent-update.service; do
+        systemctl --user -M "$user@" stop "$unit" 2>/dev/null
+        systemctl --user -M "$user@" disable "$unit" 2>/dev/null
+        systemctl --user -M "$user@" reset-failed "$unit" 2>/dev/null
+      done
+    fi
+    # Without a session of theirs: the links that enabled them, taken away as
+    # that user, so that nothing in their home can send root elsewhere.
+    home="$(getent passwd "$user" | cut -d: -f6)"
+    if [[ $home == /?* ]]; then
+      runuser -u "$user" -- rm -f -- \
+        "$home/.config/systemd/user/default.target.wants/echo-torrent-prepare.service" \
+        "$home/.config/systemd/user/graphical-session.target.wants/echo-torrent-tray.service"
+    fi
+  done
+
+  # The watcher first so it can't restart an engine or reload a table while
+  # removing units; then each engine (its stop still needs the lock's files),
+  # then the rest.
+  systemctl stop echo-torrent-watch.service 2>/dev/null || true
+  mapfile -t units < <({
+    systemctl list-units --all --plain --no-legend 'echo-torrent*' | awk '{ print $1 }'
+    systemctl list-unit-files --no-legend 'echo-torrent*' | awk '{ print $1 }'
+  } | grep -E '^echo-torrent.*\.(service|timer|socket|path)$' | sort -u)
+  for unit in "${units[@]}"; do
+    [[ $unit != *@.* ]] || continue
+    [[ $unit == echo-torrent-engine.service || $unit == echo-torrent-engine@?* ]] || continue
+    systemctl stop "$unit"
+  done
+  for unit in "${units[@]}"; do
+    [[ $unit == *@.* ]] || systemctl stop "$unit" 2>/dev/null
+    systemctl disable "$unit" 2>/dev/null
+  done
+fi
+
+for path in "$dest"/etc/systemd/system/echo-torrent* "$dest"/etc/systemd/system/*.wants/echo-torrent* \
+    "$dest"/etc/systemd/system/*.requires/echo-torrent* "$dest"/run/systemd/system/echo-torrent* \
+    "$dest"/etc/polkit-1/rules.d/*echo-torrent* "$dest"/etc/NetworkManager/dispatcher.d/*echo-torrent* \
+    "$dest"/etc/echo-torrent "$dest"/run/echo-torrent* "$dest"/var/lib/echo-torrent \
+    "$dest"/usr/lib/echo-torrent/engine-lock; do
+  rm -rf -- "$path" || left=1
+done
+rmdir --ignore-fail-on-non-empty -- "$dest/usr/lib/echo-torrent" 2>/dev/null
+
+if [[ -z $dest ]]; then
+  systemctl daemon-reload || left=1
+  systemctl reset-failed 'echo-torrent*' 2>/dev/null
+  # The lock's tables are in the kernel, not in a file. pacman runs a
+  # package's scripts in a network namespace of their own, where there is
+  # nothing to list: asked in PID 1's, which is the system's.
+  if command -v nft >/dev/null; then
+    system=()
+    if nsenter -t 1 -n true 2>/dev/null; then system=(nsenter -t 1 -n); fi
+    while read -r _ family table; do
+      [[ $table == echo_torrent* ]] || continue
+      "${system[@]}" nft delete table "$family" "$table" || left=1
+    done < <("${system[@]}" nft list tables)
+  fi
+fi
+
+if ((left)); then
+  echo "remove-system: some of Echo's system parts couldn't be removed; see above." >&2
+  exit 1
+fi

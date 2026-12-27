@@ -9,6 +9,9 @@
 
 #include "enginepolicy.h"
 #include "probe.h"
+#include "providers.h"
+#include "rootside.h"
+#include "vpndetect.h"
 
 struct RpcOptions {
     QString configDir;   // Echo's own, never Transmission's
@@ -20,13 +23,14 @@ struct RpcOptions {
     // echo-torrent.json is there but can't be trusted: nothing is added, since the
     // defaults might put it on the wrong disk.
     bool configBroken = false;
+    // Basename of the non-overwriting .broken backup written for a damaged config.
+    QString configBackupName;
     // The updater trying a new build: what the unit's check would set right
     // before the engine starts is no reason to refuse the build.
     bool settingsWillBeRepaired = false;
     QString socketPath;    // only for settings not yet written
 
     QString unit;             // the engine's system unit, empty to leave systemd alone
-    QString lockStopped;      // there when the second lock stopped the engine (engine-lock)
     QStringList startCommand; // starts the engine
     QString engineBinary;     // checked before a start; empty: not checked
     QStringList restartCommand; // and this one anew, when the tunnel was remade
@@ -58,6 +62,40 @@ struct RpcOptions {
     // Empty unless set there: {"last": {"location": "..."}}, a name to show and
     // nothing more. Whether the VPN is on is read from the interface alone.
     QString vpnStateFile;
+    // The root side's record of the lock (rootside.h); empty for none, and then
+    // nothing is configured.
+    QString tunnelRecord;
+    bool filmsEnabled = false; // when the settings say so, or a 0.1 install's
+    bool filmsOff = false;     // switched off: nothing is renamed or moved
+    // Who must own the record and its folder: root, but for tests.
+    uid_t recordOwner = 0;
+    // The unit that keeps the lock up to date (the root side's).
+    QString watchUnit;
+    // The root side of 1.0 (share/system/echo-lock). approvalsFile is root's list
+    // of the VPNs this user approved; empty where that root side isn't used.
+    QString approvalsFile;
+    QStringList lockCommand; // the helper, through pkexec
+    QString useUnit;         // + an approved VPN's id + ".service" switches to it
+    QStringList useCommand{"systemctl", "--no-ask-password", "start"}; // takes that name
+    // A 0.1 install's engine is here: its lock and names stay, and no setup.
+    bool legacy = false;
+    // The engine's unit binds in only the folders of allowedFile, so each is a
+    // mount of its own there, and a drive that comes or goes is seen by the
+    // engine from its next start.
+    bool foldersBound = false;
+    // The folders and films switch from echo-torrent.json, or their defaults.
+    void readConfig();
+    Providers::Programs programs; // the providers' clients and nmcli
+    // Test seams. Null means the real thing.
+    std::function<VpnDetect::Snapshot()> snapshot;
+    std::function<RootSide::UnitState()> unitState;
+
+    void useRootSide(const QString &user, uid_t uid);
+    // The record, empty unless root wrote it.
+    RootSide::TunnelRecord readRecord() const;
+    // Goes by what the record holds: the interface, and the address to bind.
+    // Without a record the compiled-in ones stay (a 0.1 install's).
+    void useLock(const RootSide::TunnelRecord &record);
 
     bool commandLine = false; // no settings written, no prefetching
     int pollVisibleMs = 1000;
@@ -108,6 +146,8 @@ struct RpcOptions {
     // Where block devices are told apart, to know which share a disk.
     QString sysDevices = "/sys/dev/block";
 
+    // Moves a damaged echo-torrent.json to a non-overwriting .broken backup and returns its basename.
+    static QString backupBrokenConfig(const QString &configDir);
     // The app's options: the XDG directories and echo-torrent.json. ECHO_APP_CONFIG_DIR
     // moves Echo's directory, and then systemd is left alone.
     static RpcOptions fromEnvironment(bool commandLine);

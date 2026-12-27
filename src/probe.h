@@ -48,6 +48,10 @@ struct Sockets {
 };
 Sockets sockets(qint64 pid, int peerPort, const QString &bindV4, const QString &bindV6);
 
+// Whether what is mounted there can't be taken out: a network share, or a disk
+// that is neither removable nor on USB. Anything that can't be told is false.
+bool fixedDisk(const QString &mountPoint, const QString &mountTable, const QString &sysDevices);
+
 // Mount points, from /proc/self/mountinfo. Never blocks.
 QStringList mountPoints();
 // The mount a folder needs before it may be used: the drive's mount point for

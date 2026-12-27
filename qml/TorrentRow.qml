@@ -10,6 +10,8 @@ import "ColorUtil.js" as ColorUtil
 
 Item {
     id: row
+    Accessible.role: Accessible.ListItem
+    Accessible.name: String(row.model.name || "") + ", " + String(row.model.state || "") + ", " + Math.round(Number(row.model.progress || 0) * 100) + "%"
 
     required property var model
     property bool selected: false
@@ -18,6 +20,7 @@ Item {
     property bool heldBack: false
     // Held back with the VPN on: it is the engine that has to be restarted.
     property bool cutOff: false
+    property bool filmsEnabled: true
     // The page margin: the card takes half of it and its padding the rest.
     property int gutter: 24
     property real maxWidth: 820
@@ -29,13 +32,20 @@ Item {
     property int motion180: 180
 
     // Text has to read on whatever the card is filled with just now.
+    property color defaultMutedColor: ColorUtil.mutedOn(Theme.foreground, Theme.background, 4.6)
+    property color defaultErrorColor: ColorUtil.semanticOn(Theme.colors.red !== undefined ? Theme.colors.red : Theme.accent, Theme.foreground, Theme.background, 4.6)
+    property color defaultSuccessColor: ColorUtil.semanticOn(Theme.colors.green !== undefined ? Theme.colors.green : Theme.accent, Theme.foreground, Theme.background, 4.6)
+    property color defaultWarningColor: ColorUtil.semanticOn(Theme.colors.yellow !== undefined ? Theme.colors.yellow : Theme.accent, Theme.foreground, Theme.background, 4.6)
+    property color defaultAccentTextColor: ColorUtil.semanticOn(Theme.accent, Theme.foreground, Theme.background, 4.6)
+
+    readonly property bool onDefaultSurface: !row.selected && !hoverHandler.hovered
     readonly property color surfaceColor: row.selected ? row.selectionColor
                                           : (hoverHandler.hovered ? row.hoverColor : Theme.background)
-    readonly property color mutedColor: ColorUtil.mutedOn(Theme.foreground, row.surfaceColor, 4.6)
-    readonly property color errorColor: row.readable(Theme.colors.red)
-    readonly property color successColor: row.readable(Theme.colors.green)
-    readonly property color warningColor: row.readable(Theme.colors.yellow)
-    readonly property color accentTextColor: row.readable(Theme.accent)
+    readonly property color mutedColor: row.onDefaultSurface ? row.defaultMutedColor : ColorUtil.mutedOn(Theme.foreground, row.surfaceColor, 4.6)
+    readonly property color errorColor: row.onDefaultSurface ? row.defaultErrorColor : row.readable(Theme.colors.red)
+    readonly property color successColor: row.onDefaultSurface ? row.defaultSuccessColor : row.readable(Theme.colors.green)
+    readonly property color warningColor: row.onDefaultSurface ? row.defaultWarningColor : row.readable(Theme.colors.yellow)
+    readonly property color accentTextColor: row.onDefaultSurface ? row.defaultAccentTextColor : row.readable(Theme.accent)
 
     function readable(token) {
         return ColorUtil.semanticOn(token !== undefined ? token : Theme.accent, Theme.foreground, row.surfaceColor, 4.6)
@@ -272,8 +282,8 @@ Item {
                     visible: !row.pending && opacity > 0
                     enabled: hoverHandler.hovered || row.selected
                     opacity: hoverHandler.hovered || row.selected ? 1.0 : 0.0
-                    implicitWidth: 28
-                    implicitHeight: 28
+                    implicitWidth: 32
+                    implicitHeight: 32
                     iconName: "folder"
                     iconSize: 16
                     tip: qsTr("Open Folder")
@@ -289,8 +299,8 @@ Item {
                     visible: opacity > 0
                     enabled: hoverHandler.hovered || row.selected
                     opacity: hoverHandler.hovered || row.selected ? 1.0 : 0.0
-                    implicitWidth: 28
-                    implicitHeight: 28
+                    implicitWidth: 32
+                    implicitHeight: 32
                     iconName: "trash"
                     iconSize: 15
                     iconColor: removeBtn.hovered ? row.errorColor : Theme.foreground
@@ -309,8 +319,8 @@ Item {
                     readonly property bool errored: row.model.state === "error"
                     visible: !row.pending && !(row.resumable && !Engine.driveMounted)
                     opacity: hoverHandler.hovered || row.selected || pauseResumeBtn.errored ? 1.0 : 0.42
-                    implicitWidth: errored ? pauseResumeContent.implicitWidth + 18 : 28
-                    implicitHeight: Math.max(28, Theme.textSize + 14)
+                    implicitWidth: errored ? pauseResumeContent.implicitWidth + 18 : 32
+                    implicitHeight: Math.max(32, Theme.textSize + 14)
                     padding: 0
                     topInset: 0
                     bottomInset: 0
@@ -369,7 +379,7 @@ Item {
                     bottomInset: 0
                     leftInset: 0
                     rightInset: 0
-                    visible: row.model.finished && row.model.video && !row.model.filed && Engine.driveMounted
+                    visible: row.filmsEnabled && row.model.finished && row.model.video && !row.model.filed && Engine.driveMounted
                     implicitHeight: Math.max(28, Theme.textSize + 14)
                     implicitWidth: moveChipRow.implicitWidth + 16
                     padding: 0
@@ -521,7 +531,7 @@ Item {
         }
 
         EchoMenuItem {
-            visible: row.model.finished && row.model.video && !row.model.filed && Engine.driveMounted
+            visible: row.filmsEnabled && row.model.finished && row.model.video && !row.model.filed && Engine.driveMounted
             text: qsTr("Move and Rename to Movies…")
             onTriggered: row.moveRequested(row.model.hash, row.model.name)
         }

@@ -20,6 +20,8 @@ class Theme : public QObject {
     Q_PROPERTY(QColor foreground READ foreground NOTIFY changed)
     Q_PROPERTY(QVariantMap colors READ colors NOTIFY changed)
     Q_PROPERTY(bool light READ light NOTIFY changed)
+    // The colours are an Omarchy theme's, not Echo's own.
+    Q_PROPERTY(bool omarchyTheme READ omarchyTheme NOTIFY changed)
     Q_PROPERTY(int radius READ radius NOTIFY changed)
     Q_PROPERTY(int textSize READ textSize NOTIFY changed)
     // Off with Hyprland's own, as `omarchy toggle animations` turns them off.
@@ -40,6 +42,7 @@ public:
     QColor foreground() const { return color("foreground"); }
     QVariantMap colors() const;
     bool light() const { return m_light; }
+    bool omarchyTheme() const { return m_omarchyTheme; }
     int radius() const { return m_radius; }
     int textSize() const { return m_textSize; }
     bool animations() const { return m_animations; }
@@ -66,11 +69,13 @@ private:
     QString m_directory;
     QHash<QString, QColor> m_colors;
     bool m_light = false;
+    bool m_omarchyTheme = false;
     QString m_shellConfig;
     int m_textSize = 12;
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;
     QString m_hyprctl;
+    bool m_hasHyprland = false;
     int m_radius = 0;
     bool m_animations = true;
     bool m_hyprlandAgain = false;

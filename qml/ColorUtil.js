@@ -95,6 +95,25 @@ function textOnSolid(bgColor, fg, bg) {
     return contrastRatio(cFg, cSolid) >= contrastRatio(cBg, cSolid) ? cFg : cBg
 }
 
+function accentBgForText(accent, textColor, minRatio) {
+    var cAcc = asColor(accent)
+    var cTxt = asColor(textColor)
+    var target = (minRatio !== undefined && minRatio > 0) ? minRatio : 4.5
+    if (contrastRatio(cTxt, cAcc) >= target)
+        return cAcc
+    var towards = relativeLuminance(cTxt) > 0.5 ? Qt.rgba(0, 0, 0, 1) : Qt.rgba(1, 1, 1, 1)
+    var lo = 0.0
+    var hi = 1.0
+    for (var i = 0; i < 12; i++) {
+        var mid = (lo + hi) * 0.5
+        if (contrastRatio(cTxt, mix(cAcc, towards, mid)) >= target)
+            hi = mid
+        else
+            lo = mid
+    }
+    return mix(cAcc, towards, hi)
+}
+
 function scrimColor(bg, fg, darkerBg, light) {
     if (light)
         return Qt.alpha(asColor(fg), 0.24)
@@ -119,4 +138,45 @@ function selectedFill(bg, fg, accent, light, selection) {
 
 function hairline(fg, light) {
     return Qt.alpha(asColor(fg), light ? 0.11 : 0.08)
+}
+
+function vpnTunnelDisplayName(item) {
+    if (!item)
+        return ""
+    var profile = item.profile ? String(item.profile) : ""
+    if (profile.length > 0)
+        return profile
+    var provider = item.provider ? String(item.provider) : ""
+    var kind = item.kind ? String(item.kind) : ""
+    if (provider === "wg-quick")
+        return "WireGuard"
+    if (provider === "NetworkManager") {
+        if (kind === "wireguard")
+            return "WireGuard"
+        if (kind === "ovpn")
+            return "OpenVPN"
+        return "VPN"
+    }
+    return provider
+}
+
+function vpnProviderDisplayName(provider, detected, iface) {
+    var list = detected || []
+    var targetIface = iface ? String(iface) : ""
+    if (targetIface.length > 0) {
+        for (var i = 0; i < list.length; i++) {
+            var entry = list[i]
+            if (entry && String(entry.name || entry.iface || "") === targetIface) {
+                var name = vpnTunnelDisplayName(entry)
+                if (name.length > 0)
+                    return name
+            }
+        }
+    }
+    var raw = provider ? String(provider) : ""
+    if (raw === "wg-quick")
+        return "WireGuard"
+    if (raw === "NetworkManager")
+        return "VPN"
+    return raw
 }

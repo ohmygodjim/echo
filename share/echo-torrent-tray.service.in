@@ -1,0 +1,14 @@
+# Echo's tray icon, for bars without Echo's own widget. Not enabled by
+# installing: systemctl --user enable --now echo-torrent-tray.service
+[Unit]
+Description=Echo tray icon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=@ECHO_APP_BINDIR@/echo-torrent tray
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

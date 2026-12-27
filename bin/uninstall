@@ -1,0 +1,81 @@
+#!/bin/bash
+# Removes a copy of Echo that was installed from source with
+# "cmake --install build --prefix FOLDER": stops it, takes away everything it
+# set up as root (bin/remove-system, with sudo), then the app's own files,
+# including what its updater added. Downloads are never touched. Settings and
+# the torrent list stay too, unless --settings. Running it again is harmless.
+# A packaged Echo is removed with the package manager instead.
+#
+#   bin/uninstall [--prefix FOLDER] [--settings] [--dry-run] [--yes]
+#
+# --prefix is what you gave cmake --install; ~/.local if you don't say.
+# DESTDIR=folder removes from below that folder, without root or systemd.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+prefix="$HOME/.local" settings=0 dry=0 yes=0
+while (($#)); do
+  case "$1" in
+    --prefix) prefix="${2:?--prefix needs a folder}"; shift ;;
+    --settings) settings=1 ;;
+    --dry-run) dry=1 ;;
+    --yes) yes=1 ;;
+    -h|--help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+  shift
+done
+die() { echo "uninstall: $*" >&2; exit 1; }
+dest="${DESTDIR:-}"
+[[ $EUID -ne 0 || -n $dest ]] || die "run it as your own user, not as root; it asks sudo itself"
+[[ $prefix == /* && $prefix != / ]] || die "--prefix must be a full path: $prefix"
+prefix="${prefix%/}"
+if [[ -z $dest ]] && command -v pacman >/dev/null && pacman -Qqo "$prefix/bin/echo-torrent" >/dev/null 2>&1; then
+  die "$prefix/bin/echo-torrent belongs to a package; remove it with: sudo pacman -Rs echo-torrent"
+fi
+
+app=(
+  "$prefix/bin/echo-torrent"
+  "$prefix/bin/echo-torrent.new"
+  "$prefix/bin/echo-torrent.previous"
+  "$prefix/lib/echo-torrent"
+  "$prefix/lib/systemd/user/echo-torrent-prepare.service"
+  "$prefix/lib/systemd/user/echo-torrent-tray.service"
+  "$prefix/share/systemd/user/echo-torrent-prepare.service"
+  "$prefix/share/systemd/user/echo-torrent-tray.service"
+  "$prefix/share/applications/echo-torrent.desktop"
+  "$prefix/share/icons/hicolor/scalable/apps/echo-torrent.svg"
+  "$prefix/share/licenses/echo-torrent"
+  "$prefix/share/echo-torrent"
+)
+mine=()
+widget="$HOME/.config/omarchy/plugins/echotorrent.bar"
+if ((settings)); then
+  mine+=("${XDG_CONFIG_HOME:-$HOME/.config}/echo-torrent"
+         "${XDG_STATE_HOME:-$HOME/.local/state}/echo-torrent"
+         "${XDG_CACHE_HOME:-$HOME/.cache}/echo-torrent")
+fi
+
+echo "This stops Echo and removes everything it set up as root, and:"
+printf '  %s\n' "${app[@]/#/$dest}" "$dest$widget" "${mine[@]/#/$dest}"
+((settings)) || echo "Your settings and torrent list stay (--settings removes them too). Downloads stay."
+((dry)) && exit 0
+if ! ((yes)); then
+  read -r -p "Close Echo's window first. Go ahead? [y/N] " answer
+  [[ $answer == [yY] ]] || { echo "Nothing was changed."; exit 130; }
+fi
+
+if [[ -z $dest ]]; then
+  systemctl --user disable --now echo-torrent-prepare.service echo-torrent-tray.service 2>/dev/null || true
+  sudo "$root/bin/remove-system"
+  if [[ -d $widget ]] && command -v omarchy >/dev/null; then omarchy plugin disable echotorrent.bar || true; fi
+else
+  DESTDIR="$dest" "$root/bin/remove-system"
+fi
+as_root=()
+[[ -n $dest || ! -e $prefix || -w $prefix ]] || as_root=(sudo)
+"${as_root[@]}" rm -rf -- "${app[@]/#/$dest}"
+rm -rf -- "$dest$widget"
+((!settings)) || rm -rf -- "${mine[@]/#/$dest}"
+[[ -n $dest ]] || systemctl --user daemon-reload || true
+echo "Done."

@@ -3,7 +3,7 @@
 //
 // Rules for an implementation (docs/contract.md has the rest):
 // - Nothing blocks: answer through the signals.
-// - start() is followed by engineChanged, vpnChanged, torrentsChanged and then
+// - start() is followed by engineChanged, vpnChanged, setupChanged, torrentsChanged and then
 //   ready(), exactly once, even when the engine is stopped or unreachable.
 //   The command line waits for ready() before it acts.
 // - Every action ends in exactly one actionFinished, with a translated message.
@@ -61,6 +61,26 @@ public:
 
     // Only ever called because the user clicked.
     virtual void connectVpn() = 0;
+    // Looks for tunnels again; answers through vpnChanged.
+    virtual void detectVpns() = 0;
+    virtual void selectInterface(const QString &interface) = 0;
+    // Advisory, instant and without a subprocess: why it can't be a tunnel,
+    // translated, or empty.
+    virtual QString validateInterface(const QString &interface) const;
+    // Only ever called because the user clicked. Ends in applyFinished.
+    virtual void applyLock() = 0;
+
+    // Setup (setup.h). State is told by setupChanged, which start() sends
+    // before ready(). The actions are only ever called because the user asked,
+    // and each ends in its own signal.
+    virtual void setDownloadDir(const QString &path) = 0;
+    virtual void setFilmsEnabled(bool on) = 0;
+    virtual void setFilmsDir(const QString &path) = 0;
+    virtual void browseDownloadDir() = 0; // downloadDirChosen, if one is picked
+    virtual void browseFilmsDir() = 0;    // filmsDirChosen, if one is picked
+    virtual void runSetup(const QString &interface, const QString &provider, const QString &downloadDir,
+                          bool filmsEnabled, const QString &filmsDir) = 0; // setupFinished
+    virtual void applyFolders() = 0; // foldersFinished
 
     // Renaming finished films: each click ends in actionFinished ("rename" or
     // "undoRename").
@@ -86,6 +106,12 @@ signals:
     void movieSuggestionChanged(const QString &hash);
     void driveReturned(const QString &driveName);
     void renamesChanged(const QList<RenameData> &renames, bool automatic);
+    void applyFinished(bool ok, const QString &message);
+    void setupChanged(const SetupStatus &status);
+    void setupFinished(bool ok, const QString &message);
+    void foldersFinished(bool ok, const QString &message);
+    void downloadDirChosen(const QString &path);
+    void filmsDirChosen(const QString &path);
 };
 
 // The backend the environment asks for: ECHO_APP_FAKE=<scenario> the fake one,

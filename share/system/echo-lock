@@ -1,0 +1,1328 @@
+#!/bin/bash -p
+# Echo's root side: the only writer of what ties each user's engine to the VPN
+# they approved, and the lock itself. Installed as /usr/lib/echo-torrent/echo-lock,
+# root's alone to write. Nothing it is handed is trusted: every value is checked
+# here again, and the user is whoever polkit (or sudo) says is asking.
+#
+# Through pkexec, one password each:
+#   echo-lock setup --interface=IF --downloads=DIR [--films=DIR]
+#   echo-lock approve --interface=IF
+#   echo-lock folders --downloads=DIR [--films=DIR]
+# By systemd only (their units):
+#   echo-lock use USER:ID      switch to a VPN that user approved before
+#   echo-lock verify USER      at each start of the engine: check, then nftables
+#   echo-lock confirm USER     then, from the engine's cgroup: it was for this start
+#   echo-lock drop             ExecStopPost=+: throw away what is still queued
+#   echo-lock watch            echo-torrent-watch.service
+#   echo-lock reconcile USER   one round of the watcher
+#
+# THE ORDER of every change: stop the engine, write, daemon-reload, start it. Cut
+# off anywhere, the engine is stopped, or its next start fails or is shut in:
+# the unit names an interface nothing can be called, a drop-in only ever adds a
+# name (an empty assignment would let everything out), and verify refuses a unit
+# and an approval that disagree.
+set -Eeuo pipefail
+shopt -s inherit_errexit
+# Nothing ends here without a word about why.
+trap 'echo "echo-lock: stopped at line $LINENO" >&2' ERR
+export LC_ALL=C
+umask 022
+unset CDPATH
+
+# As root, nothing from the environment is used. Otherwise (the tests) every
+# path is below a folder of theirs, and nothing here can do what they couldn't.
+if ((EUID == 0)); then
+  export PATH=/usr/bin
+  root=""
+else
+  root="${ECHO_LOCK_ROOT:?echo-lock: run by root only}"
+fi
+
+never=echo-none-never-exists # over 15 characters: no interface can be named so
+conf="$root/etc/echo-torrent"
+state="$root/run/echo-torrent"
+units="$root/etc/systemd/system"
+rules="$root/etc/polkit-1/rules.d"
+
+impostor_reason="what holds your VPN's name now isn't the VPN you approved. Check your VPN app, then press Apply to approve it again"
+verifying=""
+die() {
+  echo "echo-lock: $*" >&2
+  # A start that is refused says why where the window reads it.
+  [[ -z $verifying ]] || explain "$*" || true
+  exit 1
+}
+say() { echo "echo-lock: $*" >&2; }
+# Between the steps of a change. The kill tests put a kill in here.
+step() { :; }
+
+# ---- Who -----------------------------------------------------------------
+
+user="" uid="" gid="" home="" engine_unit="" mine="" run=""
+set_user() { # name
+  local line
+  [[ $1 =~ ^[a-z_][a-z0-9_.-]{0,31}$ && $1 != *..* ]] || die "unexpected user name"
+  line="$(getent passwd "$1")" || die "no such user: $1"
+  IFS=: read -r user _ uid gid _ home _ <<<"$line"
+  [[ $user == "$1" && $uid =~ ^[0-9]+$ ]] || die "no such user: $1"
+  ((uid != 0)) || die "Echo isn't set up for root"
+  engine_unit="echo-torrent-engine@$user.service"
+  mine="$conf/$user"
+  run="$state/$user"
+}
+# The user who asked: never an argument.
+set_caller() {
+  local asked="${PKEXEC_UID:-${SUDO_UID:-}}" line
+  [[ $asked =~ ^[0-9]+$ ]] || die "run it through pkexec or sudo, as yourself"
+  line="$(getent passwd "$asked")" || die "no such user"
+  set_user "${line%%:*}"
+}
+as_user() {
+  if ((EUID == 0)); then
+    setpriv --reuid="$uid" --regid="$gid" --init-groups -- env -i PATH=/usr/bin LC_ALL=C HOME="$home" "$@"
+  else
+    "$@"
+  fi
+}
+
+# ---- Writing -------------------------------------------------------------
+
+# Every root file: written whole beside its place, then renamed over it.
+put() { # path [mode], content on stdin
+  local dir temp
+  dir="${1%/*}"
+  mkdir -p -- "$dir"
+  temp="$(mktemp -- "$dir/.echo.XXXXXX")"
+  cat >"$temp"
+  [[ -s $temp ]] || { rm -f -- "$temp"; die "nothing to write to $1"; }
+  chmod "${2:-0644}" "$temp"
+  sync -- "$temp"
+  mv -fT -- "$temp" "$1"
+  sync -- "$dir"
+  step
+}
+
+# A change that fails leaves the files as they were, and the engine stopped.
+saved="" touched=()
+remember() { # path...
+  local path
+  [[ -n $saved ]] || saved="$(mktemp -d)"
+  for path in "$@"; do
+    [[ ! -e $path ]] || cp -p -- "$path" "$saved/${#touched[@]}"
+    touched+=("$path")
+  done
+}
+finish() {
+  local status=$? i
+  set +e
+  if [[ -n $saved ]]; then
+    if ((status != 0)); then
+      for i in "${!touched[@]}"; do
+        if [[ -e $saved/$i ]]; then
+          put "${touched[i]}" <"$saved/$i"
+        else
+          rm -f -- "${touched[i]}"
+        fi
+      done
+      systemctl daemon-reload
+      say "the change failed; the files are as they were and the engine is stopped"
+    fi
+    rm -rf -- "$saved"
+  fi
+  exit "$status"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM HUP
+
+# One change at a time. verify takes no lock: it runs inside a change's start.
+serialise() {
+  mkdir -p -- "$state"
+  chmod 0755 "$state"
+  (umask 077 && : >>"$state/.lock")
+  chmod 0600 "$state/.lock"
+  exec 9>"$state/.lock"
+  flock -w 180 9 || die "another change is still under way"
+}
+
+# ---- What a tunnel is ----------------------------------------------------
+
+# Nothing the kernel wouldn't take, and nothing that reads as an option.
+valid_interface() {
+  [[ $1 =~ ^[A-Za-z0-9_=+.-]{1,15}$ && $1 != . && $1 != .. && $1 != -* && $1 != "$never" ]]
+}
+
+# T_INDEX (empty: no such interface), T_KIND (empty: not a tunnel), T_UP, T_V4.
+T_INDEX="" T_KIND="" T_UP=0 T_V4="" T_ALIAS=""
+look() { # name
+  local json
+  T_INDEX="" T_KIND="" T_UP=0 T_V4="" T_ALIAS=""
+  json="$(ip -j -d link show dev "$1" 2>/dev/null)" || return 0
+  # Its own name, not an alternative one; no part of a bridge, bond or VRF.
+  read -r T_INDEX T_UP T_KIND < <(jq -r --arg name "$1" '
+    .[0] | select(.ifname == $name)
+    | (.linkinfo.info_kind // "") as $kind
+    | [.ifindex,
+       (if .flags | index("UP") then 1 else 0 end),
+       (if .master then "enslaved"
+        elif $kind == "wireguard" or $kind == "ovpn" then $kind
+        elif $kind == "tun" and .linkinfo.info_data.type == "tun" then "tun"
+        else "other" end)]
+    | @tsv' <<<"$json") || true
+  [[ $T_INDEX =~ ^[0-9]+$ ]] || { T_INDEX="" T_UP=0 T_KIND=""; return 0; }
+  [[ $T_KIND == wireguard || $T_KIND == ovpn || $T_KIND == tun ]] || T_KIND=""
+  T_V4="$(ip -j -4 addr show dev "$1" 2>/dev/null |
+    jq -r '[.[0].addr_info[]? | select(.family == "inet" and .scope == "global") | .local][0] // ""')" || T_V4=""
+  [[ $T_V4 =~ ^[0-9.]+$ ]] || T_V4=""
+  T_ALIAS="$(jq -r '.[0].ifalias // ""' <<<"$json")" || T_ALIAS=""
+}
+# A random alias no interface made later has, whatever its name and number.
+# Another user's engine on the same tunnel keeps the one it has.
+stamp_form='echo-torrent-[0-9a-f]{16}'
+stamp() {
+  local mark
+  if [[ ! $T_ALIAS =~ ^$stamp_form$ ]]; then
+    mark="$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')" || die "can't mark $C_NAME"
+    T_ALIAS="echo-torrent-$mark"
+    ip link set dev "$C_NAME" alias "$T_ALIAS" || die "can't mark $C_NAME"
+  fi
+}
+
+# The NetworkManager profile that made it, or "unchecked" where none did (then a
+# client with privileges made it: links NetworkManager merely sees, "connected
+# (externally)", are a client's own). Fails when it can't be told.
+nm_identity() { # name
+  local listed status=0 found
+  command -v nmcli >/dev/null || { echo unchecked; return 0; }
+  listed="$(nmcli -t -f DEVICE,STATE,CON-UUID device 2>/dev/null)" || status=$?
+  # 8: NetworkManager isn't running, so it made nothing.
+  ((status != 8)) || { echo unchecked; return 0; }
+  ((status == 0)) || die "NetworkManager couldn't say who made $1"
+  found="$(awk -F: -v name="$1" '$1 == name && $2 !~ /externally/ && $NF != "" && $NF != "--" { print $NF; exit }' <<<"$listed")" ||
+    die "couldn't read NetworkManager's list"
+  if [[ -z $found ]]; then
+    echo unchecked
+  elif [[ $found =~ ^$uuid_form$ ]]; then
+    echo "nm:$found"
+  else
+    die "NetworkManager named no profile for $1 that can be checked"
+  fi
+}
+
+# Every one of four public addresses goes into it, asked as the user, so that
+# policy rules count. Catches split tunnels, Meshnet and an idle tunnel.
+routed() { # name
+  local address device
+  for address in 1.1.1.1 8.8.8.8 93.184.216.34 129.0.0.1; do
+    device="$(ip -j -4 route get "$address" uid "$uid" 2>/dev/null | jq -r '.[0].dev // ""')" || return 1
+    [[ $device == "$1" ]] || return 1
+  done
+}
+
+public_resolver() { # address: IPv4, and one the unit's IPAddressDeny lets through
+  [[ $1 =~ ^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$ ]] || return 1
+  [[ $1 != 100.100.100.100 ]] || return 0 # Tailscale's own, inside the tunnel
+  case "$1" in
+    0.* | 127.* | 169.254.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].*) return 1 ;;
+    100.6[4-9].* | 100.[7-9][0-9].* | 100.1[01][0-9].* | 100.12[0-7].* | 22[4-9].* | 2[345][0-9].*) return 1 ;;
+  esac
+}
+# The tunnel's own name servers (only ever reached through it), else its
+# provider's, else public ones. At most three.
+resolvers() { # name v4
+  local given="" address chosen=()
+  given="$(resolvectl dns "$1" 2>/dev/null | sed 's/^[^:]*://')" || given=""
+  if [[ -z ${given// /} ]] && command -v nmcli >/dev/null; then
+    given="$(nmcli -g IP4.DNS device show "$1" 2>/dev/null | tr '|,' '  ')" || given=""
+  fi
+  if [[ -z ${given// /} ]]; then
+    case "$1:$2" in
+      nordlynx:* | nordtun:* | qtun:*) given="103.86.96.100 103.86.99.100" ;;
+      *mullvad*) given="10.64.0.1" ;;
+      proton*) given="10.2.0.1" ;;
+      wgpia*) given="10.0.0.243" ;;
+      surfshark* | *:10.14.0.2) given="162.252.172.57 149.154.159.92" ;;
+      # Mullvad's range under another name: its own server, else a public one.
+      *:10.6[4-9].* | *:10.[7-9][0-9].* | *:10.1[01][0-9].* | *:10.12[0-7].*) given="10.64.0.1 9.9.9.9" ;;
+    esac
+  fi
+  set -f
+  for address in $given; do
+    public_resolver "$address" || continue
+    [[ " ${chosen[*]} " == *" $address "* ]] || chosen+=("$address")
+    ((${#chosen[@]} < 3)) || break
+  done
+  set +f
+  ((${#chosen[@]})) || chosen=(9.9.9.9 149.112.112.112)
+  echo "${chosen[*]}"
+}
+
+# ---- The approvals and the record ----------------------------------------
+
+# Who a tunnel is, beyond its name. WireGuard: its own public key, which only
+# whoever holds the private key can give an interface. OpenVPN and other tun:
+# the NetworkManager profile that made it; one no profile made has no identity
+# to check, which is written down as such, never as an empty value. Fails when
+# it can't be told.
+uuid_form='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+key_form='[A-Za-z0-9+/]{43}='
+identity() { # name kind
+  local key
+  if [[ $2 == wireguard ]]; then
+    command -v wg >/dev/null || die "wireguard-tools is needed for a WireGuard VPN and isn't installed"
+    key="$(wg show "$1" public-key)" || die "wg couldn't read the key of $1"
+    [[ $key =~ ^$key_form$ ]] || die "$1 has no key yet. Connect the VPN first"
+    echo "key:$key"
+  else
+    nm_identity "$1"
+  fi
+}
+identity_fits() { # kind identity
+  if [[ $1 == wireguard ]]; then
+    [[ $2 =~ ^key:$key_form$ ]]
+  else
+    [[ $2 == unchecked || $2 =~ ^nm:$uuid_form$ ]]
+  fi
+}
+
+# The chosen VPN: C_NAME, C_KIND, C_ID. False if the approval can't be read or
+# doesn't hold all three. (Called in conditions, where -e is off: every step
+# here says what it does on failure.)
+C_NAME="" C_KIND="" C_ID=""
+chosen() {
+  local line
+  C_NAME="" C_KIND="" C_ID=""
+  [[ -r $mine/vpn.json ]] || return 1
+  line="$(jq -er '.chosen as $id | .approved[] | select(.id == $id) | [.name, .kind, .identity] | join(" ")' "$mine/vpn.json")" ||
+    return 1
+  read -r C_NAME C_KIND C_ID <<<"$line" || return 1
+  valid_interface "$C_NAME" && [[ $C_KIND =~ ^(wireguard|ovpn|tun)$ ]] && identity_fits "$C_KIND" "$C_ID"
+}
+
+R_INDEX=0 R_V4="" R_DNS="" R_STATE="" R_INVOCATION=""
+read_record() {
+  R_INDEX=0 R_V4="" R_DNS="" R_STATE="" R_INVOCATION=""
+  [[ -r $run/tunnel.json ]] || return 0
+  # A damaged record says nothing, and is written again from the start.
+  jq -e '.state | strings' "$run/tunnel.json" >/dev/null 2>&1 || return 0
+  R_INDEX="$(jq -r '.ifindex // 0' "$run/tunnel.json")"
+  R_V4="$(jq -r '.v4 // ""' "$run/tunnel.json")"
+  R_DNS="$(jq -r '.dns // [] | join(" ")' "$run/tunnel.json")"
+  R_STATE="$(jq -r '.state // ""' "$run/tunnel.json")"
+  R_INVOCATION="$(jq -r '.invocation // ""' "$run/tunnel.json")"
+  [[ $R_INDEX =~ ^[0-9]+$ ]] || R_INDEX=0
+}
+# state ifindex v4 dns table [invocation]
+record() {
+  local text
+  text="$(jq -cn --arg identity "${C_ID%%:*}" --arg name "$C_NAME" --arg kind "$C_KIND" --arg state "$1" --argjson index "$2" --arg v4 "$3" \
+    --arg dns "$4" --argjson table "$5" --arg invocation "${6:-}" '
+    {schema: 1, name: $name, kind: $kind, identity: $identity, ifindex: $index, v4: $v4,
+     dns: ($dns | split(" ") | map(select(. != ""))), state: $state, table: $table}
+    + (if $invocation == "" then {} else {invocation: $invocation} end)')" || die "couldn't write the record"
+  put "$run/tunnel.json" <<<"$text"
+}
+
+# Adds to the record why the engine isn't running.
+explain() { # reason
+  local text
+  [[ -r $run/tunnel.json ]] || return 0
+  text="$(jq -c --arg reason "$1" '.reason = $reason' "$run/tunnel.json")" && [[ -n $text ]] &&
+    put "$run/tunnel.json" <<<"$text"
+}
+
+# What holds the chosen name now, against what was approved:
+#   good      it, carrying the internet (or already locked, routes or not)
+#   waiting   it, but down, without an address or not carrying the internet (an
+#             exit node switched off, a client left with its mesh alone)
+#   absent    nothing by that name
+#   impostor  something else by that name
+S=""
+assess() {
+  local now=""
+  look "$C_NAME"
+  # A tunnel that can't be identified is not the approved one.
+  if [[ -n $T_INDEX && $T_KIND == "$C_KIND" ]]; then
+    now="$(identity "$C_NAME" "$T_KIND")" || now=""
+  fi
+  if [[ -z $T_INDEX ]]; then
+    S=absent
+  elif [[ $T_KIND != "$C_KIND" || -z $now || $now != "$C_ID" ]]; then
+    S=impostor
+  elif ((!T_UP)) || [[ -z $T_V4 ]] || ! routed "$C_NAME"; then
+    S=waiting
+  else
+    S=good
+  fi
+}
+
+# The unit's second half: which interface, the engine's own address shut to it,
+# and the resolver file it sees. An empty name is never written.
+stub_path() {
+  local stub
+  stub="$(readlink -f "$root/etc/resolv.conf")" || stub=""
+  stub="${stub#"$root"}"
+  [[ $stub =~ ^/[A-Za-z0-9._/-]+$ ]] || stub=/etc/resolv.conf
+  echo "$stub"
+}
+dropin_text() { # name v4 resolvers
+  local stub address
+  stub="$(stub_path)"
+  echo "# Written by echo-lock. Adds to the unit's name, which nothing can have."
+  echo "[Service]"
+  echo "RestrictNetworkInterfaces=${1:-$never}"
+  [[ -z $2 ]] || echo "IPAddressDeny=$2/32"
+  # The unit shuts private networks; the tunnel's own resolvers are there.
+  for address in $3; do echo "IPAddressAllow=$address/32"; done
+  echo "BindReadOnlyPaths=/etc/echo-torrent/$user/resolv.conf:$stub"
+}
+dropin() { echo "$units/$engine_unit.d/50-tunnel.conf"; }
+dropin_name() {
+  [[ -r $(dropin) ]] || return 0
+  sed -n 's/^RestrictNetworkInterfaces=//p' "$(dropin)"
+}
+resolv_text() { # servers
+  local address
+  echo "# Echo's engine alone uses this, and reaches them only through the tunnel."
+  for address in $1; do echo "nameserver $address"; done
+  echo "options edns0 timeout:3 attempts:2"
+}
+
+# Writes the drop-in, resolver file and record for what assess found. The engine
+# is stopped, or about to be restarted by the caller.
+write_tunnel() {
+  local name="$C_NAME" v4="" dns="" index=0 kept=locked
+  case $S in
+    good)
+      v4="$T_V4" index="$T_INDEX"
+      dns="$(resolvers "$C_NAME" "$v4")"
+      resolv_text "$dns" | put "$mine/resolv.conf"
+      put "$mine/address" <<<"$v4"
+      ;;
+    impostor) name="$never" kept=failed ;;
+  esac
+  [[ -e $mine/resolv.conf ]] || resolv_text "" | put "$mine/resolv.conf"
+  dropin_text "$name" "$v4" "$dns" | put "$(dropin)"
+  record "$kept" "$index" "$v4" "$dns" false
+}
+
+# ---- The engine ----------------------------------------------------------
+
+engine_state() {
+  local said
+  said="$(systemctl show -p ActiveState --value "$engine_unit" 2>/dev/null)" || said=unknown
+  echo "${said:-unknown}"
+}
+engine_stopped() { [[ $(engine_state) =~ ^(inactive|failed)$ ]]; }
+engine_runs() { ! engine_stopped; }
+stop_engine() {
+  systemctl stop "$engine_unit" || die "the engine couldn't be stopped, so nothing was changed"
+  step
+  engine_stopped || die "the engine is still running, so nothing was changed"
+}
+reload_units() { systemctl daemon-reload; step; }
+start_engine() {
+  systemctl reset-failed "$engine_unit" 2>/dev/null || true
+  # restart, not start: one the app started in between is replaced too.
+  systemctl restart "$engine_unit" || say "the engine didn't start; nothing can get out"
+  step
+}
+forget_held() { rm -f -- "$run/held"; }
+
+# ---- Folders -------------------------------------------------------------
+
+# What goes into a unit file may hold none of these.
+bad_path='[]["\\'\''%$:*?|[:cntrl:]]'
+
+# Why the engine may not have this folder, or nothing. Looked at as the user.
+place_problem() { # path: what can be told before it exists
+  local path="$1"
+  [[ $path == /* && ! $path =~ $bad_path ]] || { echo "isn't a plain absolute path"; return; }
+  [[ $(as_user realpath -ms -- "$path") == "$path" && $(as_user realpath -m -- "$path") == "$path" ]] ||
+    { echo "leads through a link, or isn't written plainly"; return; }
+  case "$path" in
+    "$home"/?*) [[ /${path#"$home"/} != */.* ]] || { echo "is in a hidden folder"; return; } ;;
+    /run/media/"$user"/?*/?* | /media/?*/?* | /mnt/?*/?* | /srv/?*) ;;
+    *) echo "must be a folder in your home, or a folder on a drive (not the whole drive) under /media, /mnt, /run/media or /srv"; return ;;
+  esac
+  [[ $path != */.* ]] || { echo "is in a hidden folder"; return; }
+}
+folder_problem() { # path
+  local path="$1" part="" rest owner mode group type why
+  why="$(place_problem "$path")"
+  [[ -z $why ]] || { echo "$why"; return; }
+  as_user test -d "$path" || { echo "isn't a folder that is there"; return; }
+  local mounted=0
+  timeout 5 mountpoint -q -- "$path" || mounted=$?
+  ((mounted != 0)) || { echo "is a whole drive; choose a folder on it"; return; }
+  # 32: it is not one. Anything else is no answer.
+  ((mounted == 32 || mounted == 1)) || { echo "can't be looked at"; return; }
+  # Nobody but you and root can swap any part of the way there.
+  rest="${path#/}"
+  while [[ -n $rest ]]; do
+    part="$part/${rest%%/*}"
+    [[ $rest == */* ]] && rest="${rest#*/}" || rest=""
+    read -r owner group mode type < <(as_user stat -c '%u %g %a %F' -- "$part") || { echo "can't be looked at"; return; }
+    [[ $type == directory ]] || { echo "leads through something that isn't a folder"; return; }
+    if [[ $part == "$path" ]]; then
+      [[ $owner == "$uid" ]] || { echo "belongs to someone else"; return; }
+    else
+      [[ $owner == 0 || $owner == "$uid" ]] || { echo "is inside another user's folder"; return; }
+    fi
+    # Sticky (/tmp-like) folders let nobody move another's entries.
+    if (((8#$mode & 8#1000) == 0)); then
+      (((8#$mode & 8#002) == 0)) || { echo "is in a folder anyone can change"; return; }
+      # A user's own private group is as good as the user.
+      (((8#$mode & 8#020) == 0)) || [[ $group == "$gid" && $(getent group "$group" | cut -d: -f1) == "$user" ]] ||
+        { echo "is in a folder others can change"; return; }
+    fi
+  done
+}
+
+# F_DOWNLOADS F_FILMS, checked; a films folder that is missing is made, as the
+# user, where its parent is.
+F_DOWNLOADS="" F_FILMS=""
+check_folders() {
+  local why
+  why="$(folder_problem "$F_DOWNLOADS")"
+  [[ -z $why ]] || die "the download folder $why: $F_DOWNLOADS"
+  [[ -n $F_FILMS ]] || return 0
+  local made=0
+  if ! as_user test -e "$F_FILMS"; then
+    why="$(place_problem "$F_FILMS")"
+    [[ -z $why ]] || die "the films folder $why: $F_FILMS"
+    as_user mkdir -- "$F_FILMS" || die "couldn't make the films folder: $F_FILMS"
+    made=1
+  fi
+  why="$(folder_problem "$F_FILMS")"
+  if [[ -n $why ]]; then
+    ((!made)) || as_user rmdir -- "$F_FILMS"
+    die "the films folder $why: $F_FILMS"
+  fi
+}
+# The outermost of the two only: a folder inside another is reached through it,
+# and the engine can then swap neither.
+writable_folders() {
+  local all=("$F_DOWNLOADS")
+  if [[ -n $F_FILMS ]]; then
+    if [[ $F_DOWNLOADS == "$F_FILMS" || $F_DOWNLOADS == "$F_FILMS"/* ]]; then
+      all=("$F_FILMS")
+    elif [[ $F_FILMS != "$F_DOWNLOADS"/* ]]; then
+      all+=("$F_FILMS")
+    fi
+  fi
+  printf '%s\n' "${all[@]}"
+}
+# The unit's first half: this user's own folders, and nothing else of theirs.
+folders_text() {
+  local own="$home/.config/echo-torrent" folder
+  cat <<TEXT
+# Written by echo-lock from the folders you allowed.
+[Unit]
+ConditionPathExists=$own/engine/settings.json
+
+[Service]
+Environment="ECHO_ENGINE_DIR=$own/engine"
+BindPaths="$own/engine" "-$own/staging"
+BindReadOnlyPaths="-$own/echo-torrent.json" "-$own/prepare.json" "-$home/.config/user-dirs.dirs" -/dev/disk/by-uuid
+TEXT
+  while IFS= read -r folder; do echo "BindPaths=\"-$folder\""; done < <(writable_folders)
+}
+# The file system a path is on and where on it, which stay when a drive is
+# plugged in again, and the device that has it now. A file system without a UUID
+# (a network share) is told by its type and source.
+place_form='{fs: (if (.uuid // "") != "" then "uuid:" + .uuid else "at:" + .fstype + ":" + (.source | sub("\\[.*$"; "")) end),
+  sub: ((if .fsroot == "/" then "" else .fsroot end) + (if .target == "/" then $path else $path[(.target | length):] end)
+        | if . == "" then "/" else . end),
+  dev: ."maj:min"}'
+place_of() { # path
+  local seen
+  seen="$(as_user timeout -s KILL 5 findmnt -J -n -T "$1" -o TARGET,SOURCE,FSTYPE,UUID,FSROOT,MAJ:MIN)" || return 1
+  jq -ce --arg path "$1" ".filesystems[0] | $place_form" <<<"$seen"
+}
+# What the unit binds that is the user's to swap: their own folders of Echo's,
+# and the few files of theirs the engine reads.
+own_paths() {
+  local own="$home/.config/echo-torrent"
+  printf '%s\n' "$own/engine" "$own/staging" "$own/echo-torrent.json" "$own/prepare.json" "$home/.config/user-dirs.dirs"
+}
+check_own() {
+  local path
+  while IFS= read -r path; do
+    as_user test -e "$path" || as_user test -L "$path" || continue
+    [[ $(as_user realpath -m -- "$path") == "$path" ]] || die "$path is, or leads through, a link"
+  done < <(own_paths)
+}
+put_folders() {
+  local folders all=() ids='{}' path place
+  check_own
+  folders="$(writable_folders)" || die "no folders"
+  mapfile -t all <<<"$folders"
+  while IFS= read -r path; do all+=("$path"); done < <(own_paths)
+  for path in "${all[@]}"; do
+    as_user test -e "$path" || continue
+    place="$(place_of "$path")" || die "couldn't tell what drive $path is on"
+    ids="$(jq -c --arg path "$path" --argjson place "$place" '.[$path] = ($place | del(.dev))' <<<"$ids")" || die "no folders"
+  done
+  folders_text | put "$units/$engine_unit.d/10-folders.conf"
+  jq -cn --arg writable "$folders" --argjson ids "$ids" '{writable: ($writable | split("\n")), ids: $ids}' |
+    put "$mine/folders.json"
+}
+# At each start: every folder that is there must be the approved one, by file
+# system and place, on whatever device has it today, with no link on the way.
+# What was seen goes to confine, which holds the engine's own view to it; a
+# folder that isn't there may not turn up unchecked.
+hold_folders() {
+  local all=() path place was now held='{}' wrong="isn't the folder, or on the drive, that you allowed. Choose your folders again in Settings"
+  check_own
+  # An empty or damaged list approves nothing.
+  jq -es 'length == 1 and (.[0].writable | arrays | length > 0)' "$mine/folders.json" >/dev/null 2>&1 ||
+    die "the approved folders can't be read. Choose your folders again in Settings"
+  mapfile -t all < <(jq -r '.writable[]' "$mine/folders.json"; own_paths)
+  ((${#all[@]})) || die "no folders are approved"
+  for path in "${all[@]}"; do
+    now=""
+    if as_user test -e "$path"; then
+      [[ $(as_user realpath -m -- "$path") == "$path" ]] || die "$path is, or leads through, a link"
+      place="$(place_of "$path")" || die "couldn't tell what drive $path is on"
+      was="$(jq -r --arg path "$path" '.ids[$path] // empty | .fs + " " + .sub' "$mine/folders.json")" || die "no folders"
+      [[ -z $was || $was == "$(jq -r '.fs + " " + .sub' <<<"$place")" ]] || die "$path $wrong"
+      now="$(jq -r '.dev + " " + .sub' <<<"$place")" || die "no folders"
+    fi
+    held="$(jq -c --arg path "$path" --arg now "$now" '.[$path] = $now' <<<"$held")" || die "no folders"
+  done
+  jq -cn --argjson held "$held" '{mounts: $held}' | put "$run/held.json"
+}
+# Which of the folders are there now, and on what.
+folders_seen() {
+  local folder seen=""
+  while IFS= read -r folder; do
+    seen+="$(as_user timeout -s KILL 3 stat -c %d:%i -- "$folder" 2>/dev/null || echo -) "
+  done < <(jq -r '.writable[]' "$mine/folders.json")
+  echo "$seen"
+}
+
+# ---- What the user asks for ----------------------------------------------
+
+A_IF="" A_DOWN="" A_FILMS=""
+arguments() { # allowed-options argument...
+  local allowed="$1" argument; shift
+  for argument in "$@"; do
+    case "$argument" in
+      --interface=*) [[ $allowed == *i* && -z $A_IF ]] || die "unexpected argument"; A_IF="${argument#*=}" ;;
+      --downloads=*) [[ $allowed == *d* && -z $A_DOWN ]] || die "unexpected argument"; A_DOWN="${argument#*=}" ;;
+      --films=*) [[ $allowed == *d* && -z $A_FILMS ]] || die "unexpected argument"; A_FILMS="${argument#*=}" ;;
+      *) die "unexpected argument" ;;
+    esac
+  done
+}
+needs_tools() {
+  local tool
+  for tool in ip nft ss jq systemctl setpriv flock; do
+    command -v "$tool" >/dev/null || die "$tool is needed and isn't installed"
+  done
+}
+# A VPN to approve must be there, up, and carrying the internet right now.
+check_new() {
+  valid_interface "$A_IF" || die "that isn't an interface name"
+  look "$A_IF"
+  [[ $T_KIND != wireguard ]] || command -v wg >/dev/null ||
+    die "wireguard-tools is needed for a WireGuard VPN and isn't installed"
+  [[ -n $T_INDEX ]] || die "there is no interface $A_IF. Connect the VPN first"
+  [[ -n $T_KIND ]] || die "$A_IF isn't a VPN tunnel"
+  ((T_UP)) && [[ -n $T_V4 ]] || die "$A_IF is off or has no IPv4 address. Connect the VPN first"
+  routed "$A_IF" || die "the internet doesn't go through $A_IF. Connect the VPN first (on Tailscale, choose an exit node)"
+}
+# Adds what check_new passed to the approvals and chooses it.
+approve_text() {
+  local own id old='{"schema":1,"approved":[]}'
+  own="$(identity "$A_IF" "$T_KIND")" || exit 1
+  [[ -n $own ]] && identity_fits "$T_KIND" "$own" || die "$A_IF couldn't be identified"
+  id="$(printf '%s/%s/%s' "$A_IF" "$T_KIND" "$own" | sha256sum)" || die "couldn't name the approval"
+  id="${id:0:16}"
+  # A damaged file holds no approvals: this one, with the password, starts anew.
+  if [[ -r $mine/vpn.json ]] && jq -e '.approved | arrays' "$mine/vpn.json" >/dev/null 2>&1; then
+    old="$(<"$mine/vpn.json")"
+  fi
+  jq -ce --arg id "$id" --arg name "$A_IF" --arg kind "$T_KIND" --arg own "$own" '
+    .approved |= (map(select(.name != $name)) + [{id: $id, name: $name, kind: $kind, identity: $own}])
+    | .chosen = $id' <<<"$old" || die "the approvals couldn't be read"
+}
+# Said once, when such a VPN is approved.
+warn_unchecked() {
+  [[ $C_ID != unchecked ]] ||
+    say "note: $C_NAME has no identity Echo can check, only its name and kind. Any program with system privileges could stand in for it"
+}
+
+polkit_rules() {
+  cat <<'RULES'
+// Written by echo-lock. Each user may start and stop their own engine of Echo's,
+// and switch it between the VPNs they approved, without a password. Nothing else.
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units")
+        return;
+    var unit = action.lookup("unit"), verb = action.lookup("verb");
+    if (unit === "echo-torrent-engine@" + subject.user + ".service"
+            && ["start", "stop", "restart"].indexOf(verb) >= 0)
+        return polkit.Result.YES;
+    var use = /^echo-torrent-use@([^:]+):[0-9a-f]{16}\.service$/.exec(unit);
+    if (verb === "start" && use && use[1] === subject.user)
+        return polkit.Result.YES;
+});
+RULES
+}
+
+cmd_setup() {
+  arguments id "$@"
+  set_caller
+  needs_tools
+  [[ ! -e $units/echo-torrent-engine.service ]] ||
+    die "an older Echo's engine is installed here. Remove it first (bin/uninstall-system)"
+  [[ $home =~ ^/ && ! $home =~ $bad_path && $(as_user realpath -m -- "$home") == "$home" ]] ||
+    die "a home folder like this isn't supported: $home"
+  serialise
+  check_new
+  F_DOWNLOADS="$A_DOWN" F_FILMS="$A_FILMS"
+  check_folders
+  # Nothing of the system's has been written up to here.
+  stop_engine
+  remember "$mine/vpn.json" "$mine/folders.json" "$mine/resolv.conf" "$mine/address" "$run/tunnel.json" \
+    "$(dropin)" "$units/$engine_unit.d/10-folders.conf" "$rules/49-echo-torrent.rules"
+  local approvals
+  approvals="$(approve_text)" || exit 1
+  put "$mine/vpn.json" <<<"$approvals"
+  put_folders
+  polkit_rules | put "$rules/49-echo-torrent.rules"
+  chosen || die "the approval couldn't be written"
+  R_INDEX=0
+  assess
+  [[ $S == good ]] || die "$C_NAME changed while being set up; try again"
+  write_tunnel
+  forget_held
+  folders_seen | put "$run/folders.seen"
+  reload_units
+  systemctl enable --now echo-torrent-watch.service || die "the watcher didn't start"
+  step
+  warn_unchecked
+}
+
+# The shared end of a change of VPN: stopped, written, reloaded, started.
+switch_to() { # new vpn.json on stdin
+  local next was=0
+  next="$(cat)"
+  if engine_runs || [[ -e $run/held ]]; then was=1; fi
+  stop_engine
+  remember "$mine/vpn.json" "$mine/resolv.conf" "$mine/address" "$run/tunnel.json" "$(dropin)"
+  echo "$next" | put "$mine/vpn.json"
+  chosen || die "the approval couldn't be written"
+  R_INDEX=0
+  assess
+  write_tunnel
+  forget_held
+  reload_units
+  ((!was)) || start_engine
+}
+
+cmd_approve() {
+  arguments i "$@"
+  set_caller
+  needs_tools
+  serialise
+  [[ -r $mine/vpn.json ]] || die "Echo isn't set up yet"
+  check_new
+  local approvals
+  approvals="$(approve_text)" || exit 1
+  switch_to <<<"$approvals"
+  warn_unchecked
+}
+
+cmd_use() { # USER:ID
+  local id="${1#*:}"
+  [[ -z ${PKEXEC_UID:-} && $1 == *:* && $id =~ ^[0-9a-f]{16}$ ]] || die "not an approved VPN"
+  set_user "${1%%:*}"
+  serialise
+  [[ -r $mine/vpn.json ]] && jq -e --arg id "$id" 'any(.approved[]; .id == $id)' "$mine/vpn.json" >/dev/null ||
+    die "not an approved VPN"
+  local approvals
+  approvals="$(jq -c --arg id "$id" '.chosen = $id' "$mine/vpn.json")" || die "the approvals couldn't be read"
+  switch_to <<<"$approvals"
+}
+
+cmd_folders() {
+  local was=0
+  arguments d "$@"
+  set_caller
+  needs_tools
+  serialise
+  [[ -r $mine/vpn.json ]] || die "Echo isn't set up yet"
+  F_DOWNLOADS="$A_DOWN" F_FILMS="$A_FILMS"
+  check_folders
+  if engine_runs || [[ -e $run/held ]]; then was=1; fi
+  stop_engine
+  remember "$mine/folders.json" "$units/$engine_unit.d/10-folders.conf"
+  put_folders
+  folders_seen | put "$run/folders.seen"
+  forget_held
+  reload_units
+  ((!was)) || start_engine
+}
+
+# ---- The lock itself -----------------------------------------------------
+
+# This unit's cgroup, or nothing and a failure. Whatever is done with it must be
+# done to one engine alone: an empty one, or the root, would take in every
+# process on the machine.
+own_cgroup() {
+  local group
+  group="$(sed -n 's/^0:://p' "$root/proc/self/cgroup")"
+  group="${group%/.control}"
+  group="${group#/}"
+  engine_group "$group" || die "not in an engine's cgroup: '/$group'"
+  echo "$group"
+}
+engine_group() { # cgroup
+  [[ $1 =~ ^([A-Za-z0-9_.-]+/)*echo-torrent-engine@[A-Za-z0-9_.-]+[.]service$ && /$1/ != */../* &&
+    -d $root/sys/fs/cgroup/$1 ]]
+}
+
+# The VPN's own encrypted flow, as nftables matches, one a line. WireGuard and
+# OpenVPN's kernel offload send it with the socket of the packet inside, so it
+# looks like the engine's. It is let through by all that is known of it: the
+# server's address and port, the port its socket holds, and that socket's own
+# address where the kernel says. Nothing printed: there is no flow to let out.
+# OpenVPN and other tunnels without offload send from their own socket.
+transport() {
+  local port ends
+  case $C_KIND in
+    wireguard)
+      local mark own
+      port="$(wg show "$C_NAME" listen-port)" || return 1
+      ends="$(wg show "$C_NAME" endpoints)" || return 1
+      mark="$(wg show "$C_NAME" fwmark)" || return 1
+      own="$(cat "$mine/address")" || return 1
+      if [[ $mark =~ ^0x[0-9a-f]+$ ]]; then
+        mark="meta mark $mark "
+      elif [[ $mark == off ]]; then
+        mark=""
+      else
+        return 1
+      fi
+      awk -v from="$port" -v mark="$mark" -v own="$own" '
+        from ~ /^[1-9][0-9]*$/ {
+          at = $2; to = at; sub(/.*:/, "", to); sub(/:[0-9]+$/, "", at); gsub(/[][]/, "", at)
+          if (to ~ /^[0-9]+$/ && at ~ /^[0-9a-f.:]+$/)
+            print mark (at ~ /:/ ? "ip6" : "ip saddr != " own " ip") " daddr " at " udp dport " to " udp sport " from }' <<<"$ends" | sort -u
+      ;;
+    ovpn) ovpn_peers "$1" | sort -u ;;
+  esac
+}
+
+# Asks the kernel's OpenVPN module for the peers of the interface with this index:
+# where it sends to now, also after the server has moved.
+ovpn_peers() { # ifindex
+  timeout 5 python3 -I - "$1" <<'PY'
+import os, socket, struct, sys
+
+def attr(kind, data):
+    return struct.pack("=HH", 4 + len(data), kind) + data + b"\0" * (-len(data) % 4)
+
+def attrs(data):
+    found = {}
+    while len(data) >= 4:
+        size, kind = struct.unpack_from("=HH", data)
+        if size < 4:
+            break
+        found[kind & 0x3fff] = data[4:size]
+        data = data[(size + 3) & ~3:]
+    return found
+
+def ask(sock, family, command, version, flags, body):
+    message = struct.pack("=BBH", command, version, 0) + body
+    sock.send(struct.pack("=IHHII", 16 + len(message), family, 1 | flags, 1, 0) + message)
+    replies = []
+    while True:
+        data = sock.recv(65536)
+        while len(data) >= 16:
+            size, kind = struct.unpack_from("=IH", data)
+            if kind == 3:  # done
+                return replies
+            if kind == 2:  # error
+                raise SystemExit("netlink: " + os.strerror(-struct.unpack_from("=i", data, 16)[0]))
+            replies.append(attrs(data[20:size]))
+            data = data[(size + 3) & ~3:]
+        if not flags:
+            return replies
+
+sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16)
+sock.settimeout(3)
+family = struct.unpack("=H", ask(sock, 16, 3, 1, 0, attr(2, b"ovpn\0"))[0][1])[0]
+# OVPN_CMD_PEER_GET, a dump, for this interface.
+for reply in ask(sock, family, 3, 1, 0x300, attr(1, struct.pack("=I", int(sys.argv[1])))):
+    peer = attrs(reply.get(2, b""))
+    if 5 not in peer or 12 not in peer:
+        continue
+    remote, local = struct.unpack(">H", peer[5])[0], struct.unpack(">H", peer[12])[0]
+    for name, to, mine, kind in (("ip", 2, 10, socket.AF_INET), ("ip6", 3, 11, socket.AF_INET6)):
+        if to in peer:
+            where = socket.inet_ntop(kind, peer[to])
+            source = socket.inet_ntop(kind, peer[mine]) if mine in peer else ""
+            if source.strip("0.:"):
+                source = f"{name} saddr {source} "
+            else:
+                source = ""
+            if where.startswith("::ffff:") and "." in where:
+                name, where = "ip", where[7:]
+                source = source.replace("ip6 saddr ::ffff:", "ip saddr ")
+            print(f"{source}{name} daddr {where} udp dport {remote} udp sport {local}")
+PY
+}
+
+# What is in the table, to tell whether it has been touched since it was loaded.
+# nft writes an interface index as its name while there is one, and as a number
+# once it is gone: the chosen name, while it has the pinned index, is read back
+# as that index, so a VPN going off changes nothing here.
+table_text() { # pinned-index
+  local text
+  text="$(nft -s -n list table inet "echo_torrent_$uid" 2>/dev/null)" || return 1
+  if [[ ${1:-} =~ ^[0-9]+$ && $T_INDEX == "$1" ]]; then
+    text="${text//"oif != \"$C_NAME\""/"oif != $1"}"
+  fi
+  printf '%s\n' "$text"
+}
+
+# The table of this user's engine. Kept after a stop; loaded anew at each start,
+# since the cgroup gets a new identity every time. index empty: nothing leaves.
+#
+# The engine's packets are held twice, so that neither a rule of someone else's
+# that writes over the priority nor one that reroutes a packet afterwards is
+# enough to let one out: by their cgroup as they are sent (late, after others'
+# chains), and by the tag as they leave (early, before others can touch it). The
+# last two rules are for what carries the tunnel's address and no tag: a program
+# may send that where it likes, but nothing may that no program holds any more,
+# as a connection the engine left behind.
+load() { # cgroup index [transport]
+  local group="$1" index="$2" flows="${3:-}" table="echo_torrent_$uid" tag slashes match out="" flow sent="" left=""
+  local address="" leftover=""
+  engine_group "$group" && [[ $group == */echo-torrent-engine@"$user".service || $group == echo-torrent-engine@"$user".service ]] ||
+    die "not the engine's cgroup: $group"
+  slashes="${group//[^\/]/}"
+  match="socket cgroupv2 level $((${#slashes} + 1)) \"$group\""
+  tag="ecec:$(printf '%x' $((uid % 65535 + 1)))"
+  if [[ -n $index ]]; then
+    out="oif != $index "
+    while IFS= read -r flow; do
+      [[ -n $flow ]] || continue
+      [[ $flow =~ ^[a-z0-9!=\ .:]+$ ]] || die "unexpected transport"
+      sent+="    $match $flow accept"$'\n'
+      left+="    meta priority $tag $flow accept"$'\n'
+    done <<<"$flows"
+  fi
+  [[ ! -r $mine/address ]] || address="$(<"$mine/address")"
+  if [[ $address =~ ^[0-9.]+$ ]]; then
+    leftover="    ip saddr $address ${out}oifname != \"lo\" meta skuid 0-4294967294 accept
+    ip saddr $address ${out}oifname != \"lo\" drop"
+  fi
+  nft -f - <<NFT
+table inet $table
+delete table inet $table
+table inet $table {
+  comment "echo-torrent: $user's engine sends only through $C_NAME"
+  chain tag {
+    type filter hook output priority 300; policy accept;
+    $match meta priority set $tag
+$sent    $match ${out}drop
+  }
+  chain judge {
+    type filter hook postrouting priority -310; policy accept;
+$left    meta priority $tag ${out}drop
+$leftover
+  }
+}
+NFT
+}
+
+# Loaded, and remembered as it is, with what it was loaded for. Root's alone.
+pin() { # index transport [stamp]
+  local seen
+  seen="$(table_text "$1")" || die "the lock's table didn't load"
+  [[ -n $seen && $seen != *dormant* ]] || die "the lock's table didn't load"
+  put "$run/table" 0600 <<<"$seen"
+  printf '%s %s\n%s\n' "${1:-none}" "${3:-none}" "$2" | put "$run/pin" 0600
+}
+
+# The engine start that is waiting, as systemd has it now: its number and cgroup.
+this_start() {
+  local group invocation
+  group="$(systemctl show -p ControlGroup --value "$engine_unit")" || die "no cgroup"
+  invocation="$(systemctl show -p InvocationID --value "$engine_unit")" || die "no engine start to check"
+  [[ $invocation =~ ^[0-9a-f]{32}$ ]] && engine_group "${group#/}" || die "no engine start to check"
+  echo "$invocation ${group#/}"
+}
+
+# The engine's own last word after the check, from its cgroup: the check was for
+# this very start, and the table holds this very cgroup (one made for an earlier
+# one is listed without its name).
+cmd_confirm() {
+  local group checked
+  [[ -z ${PKEXEC_UID:-} ]] || die "only the engine's unit runs this"
+  set_user "$1"
+  verifying=1
+  group="$(own_cgroup)" || exit 1
+  checked="$(jq -r '.invocation // ""' "$run/tunnel.json")" || die "the VPN wasn't checked"
+  [[ ${INVOCATION_ID:-} =~ ^[0-9a-f]{32}$ && $checked == "$INVOCATION_ID" ]] ||
+    die "the VPN check wasn't made for this start"
+  [[ $(table_text "") == *"\"$group\""* ]] || die "the lock's table isn't this start's"
+}
+
+cmd_verify() {
+  local allowed name named=0 index="" invocation group start
+  [[ -z ${PKEXEC_UID:-} ]] || die "only the engine's unit runs this"
+  set_user "$1"
+  verifying=1
+  chosen || die "no VPN is approved"
+  start="$(this_start)" || exit 1
+  read -r invocation group <<<"$start"
+  # What systemd will really hold this start to.
+  allowed="$(systemctl show -p RestrictNetworkInterfaces --value "$engine_unit")"
+  [[ " $allowed " == *" $never "* ]] || die "the unit isn't the one Echo ships"
+  set -f
+  for name in $allowed; do
+    [[ $name == "$never" || $name == "$C_NAME" ]] || die "the unit lets the engine onto $name, which isn't the chosen VPN"
+    [[ $name != "$C_NAME" ]] || named=1
+  done
+  set +f
+  # No engine without its watcher.
+  systemctl is-active --quiet echo-torrent-watch.service || die "the watcher isn't running"
+  assess
+  case $S in
+    good)
+      ((named)) || die "the unit doesn't name $C_NAME yet"
+      index="$T_INDEX"
+      ;;
+    impostor) ((!named)) || die "something else holds the name $C_NAME" ;;
+  esac
+  local flows="" dns
+  if [[ -n $index ]]; then
+    stamp
+    flows="$(transport "$index")" || die "couldn't tell where $C_NAME sends its own packets"
+  fi
+  load "$group" "$index" "$flows"
+  pin "$index" "$flows" "$T_ALIAS"
+  hold_folders
+  [[ $(this_start) == "$start" ]] || die "the engine start this check was for is gone"
+  # Written last: the number in it says all of the above was done for this start.
+  if [[ $S == good ]]; then
+    # The servers in the file the engine is shown, not whatever is said by now.
+    dns="$(sed -n 's/^nameserver //p' "$mine/resolv.conf" | tr '\n' ' ')" || die "no resolver file"
+    record locked "$T_INDEX" "$T_V4" "$dns" true "$invocation"
+  elif [[ $S == impostor ]]; then
+    record failed 0 "" "" true "$invocation"
+    explain "$impostor_reason"
+  else
+    record locked 0 "" "" true "$invocation"
+  fi
+}
+
+# Closes the sockets a stopped engine leaves behind, with what they had to send.
+# The table stays: it holds back anything this misses.
+cmd_drop() {
+  local group where left
+  [[ -z ${PKEXEC_UID:-} ]] || die "only the engine's unit runs this"
+  group="$(own_cgroup)" || exit 1
+  where="/sys/fs/cgroup/$group"
+  ss -K -t -u -a cgroup "$where" >/dev/null || die "couldn't close what the engine left open"
+  left="$(ss -H -t -u -a cgroup "$where")" || die "couldn't see what the engine left open"
+  [[ -z $left ]] || die "couldn't close all the engine left open; the lock still holds it back"
+}
+
+# ---- The watcher ---------------------------------------------------------
+
+# Brings one user's engine back in line with what is there now.
+cmd_reconcile() {
+  [[ -z ${PKEXEC_UID:-} ]] || die "only the watcher runs this"
+  set_user "$1"
+  serialise
+  [[ -e $mine/vpn.json ]] || return 0
+  if ! chosen; then
+    say "$user's approval can't be read; the engine is stopped"
+    shut || say "couldn't shut the table"
+    record failed 0 "" "" false ""
+    explain "Your saved VPN lock file is damaged, so downloads are stopped to stay safe. Re-approve your VPN to continue" || true
+    stop_engine
+    return 0
+  fi
+  bring_in_line
+  remember_running
+}
+# Everything of the running engine's is dropped.
+shut() {
+  local group
+  group="$(systemctl show -p ControlGroup --value "$engine_unit")" || return 1
+  [[ -n $group ]] || return 0
+  load "${group#/}" ""
+}
+bring_in_line() {
+  local was=0 held=0 table=1 seen moved=0 group current saved index flows now stamped again=0
+  ! engine_runs || was=1
+  [[ ! -e $run/held ]] || held=1
+  read_record
+  assess
+  # (While it is starting, verify hasn't loaded the table yet.)
+  if [[ $(engine_state) == active ]]; then
+    index="" flows="" stamped=""
+    { read -r index stamped; flows="$(cat)"; } 2>/dev/null <"$run/pin" || index=""
+    current="$(table_text "$index")" || current=""
+    saved="$(cat "$run/table" 2>/dev/null)" || saved=""
+    if [[ -z $index || -z $current || $current != "$saved" ]]; then
+      if [[ $(engine_state) == active ]]; then
+        table=0
+        say "the lock's table was changed or removed"
+      fi
+    elif [[ $index != none && $S == good && $T_INDEX == "$index" ]]; then
+      if [[ $T_ALIAS != "$stamped" ]]; then
+        say "$C_NAME was made anew"
+        again=1
+      else
+        if ! now="$(transport "$index")"; then
+          # Gone while being asked, or worse: a fresh start and its checks.
+          say "couldn't tell where $C_NAME sends its own packets"
+          table=0
+        elif [[ $now != "$flows" ]]; then
+          # The server moved: the same tunnel, checked just now, lets its new
+          # flow out. One load of nftables, so nothing is open in between.
+          group="$(systemctl show -p ControlGroup --value "$engine_unit")" || die "no cgroup"
+          load "${group#/}" "$index" "$now"
+          pin "$index" "$now" "$stamped"
+        fi
+      fi
+    fi
+    if ((!table)); then
+      # Said at once, then everything of the engine's is dropped, then it is
+      # stopped: only a new start and its checks pin a tunnel again.
+      [[ ! -r $run/tunnel.json ]] || record "${R_STATE:-locked}" "$R_INDEX" "$R_V4" "$R_DNS" false "$R_INVOCATION"
+      shut || say "couldn't shut the table"
+      stop_engine
+    fi
+  fi
+  # A drive with an allowed folder came or went: the engine sees it from a start.
+  if [[ -r $mine/folders.json ]]; then
+    seen="$(folders_seen)"
+    if [[ ! -r $run/folders.seen || $seen != "$(<"$run/folders.seen")" ]]; then
+      [[ ! -r $run/folders.seen ]] || moved=1
+      echo "$seen" | put "$run/folders.seen"
+    fi
+  fi
+  case $S in
+    good)
+      if ((T_INDEX != R_INDEX || again)) || [[ $T_V4 != "$R_V4" || $(resolvers "$C_NAME" "$T_V4") != "$R_DNS" ||
+            $R_STATE != locked || $(dropin_name) != "$C_NAME" ]] || ((held)) ||
+        ! grep -qsF -- ":$(stub_path)" "$(dropin)"; then
+        ((!again)) || shut || say "couldn't shut the table"
+        stop_engine
+        write_tunnel
+        forget_held
+        reload_units
+        ((!was && !held)) || start_engine
+        return 0
+      fi
+      ;;
+    impostor)
+      if [[ $R_STATE != failed || $(dropin_name) != "$never" ]]; then
+        say "something else holds the name $C_NAME; the engine is shut in"
+        ((!was)) || echo | put "$run/held"
+        shut || say "couldn't shut the table"
+        stop_engine
+        write_tunnel
+        explain "$impostor_reason"
+        reload_units
+        return 0
+      fi
+      ;;
+    absent | waiting)
+      # The tunnel is gone, down or no longer the way out. The engine stays up,
+      # for its list, with nothing let out of it until a new start finds the
+      # tunnel again.
+      if [[ -z $R_STATE || $R_STATE == failed || $(dropin_name) != "$C_NAME" ]]; then
+        stop_engine
+        write_tunnel
+        reload_units
+        ((!was && !held)) || start_engine
+        forget_held
+        return 0
+      fi
+      if [[ $(engine_state) == active && -n $index && $index != none ]]; then
+        say "$C_NAME is off; nothing of the engine's leaves until it is back"
+        shut || die "couldn't shut the table"
+        pin "" ""
+      fi
+      if ((R_INDEX > 0)); then
+        record locked 0 "" "" "$([[ $table == 1 ]] && echo true || echo false)" "$R_INVOCATION"
+        step
+      fi
+      ;;
+  esac
+  if ((was && (!table || moved))); then
+    start_engine
+  fi
+}
+
+# Which engines ran, so that one the watcher's own end took down comes back.
+remember_running() {
+  if [[ $(engine_state) == active ]]; then
+    [[ -e $run/wanted ]] || echo | put "$run/wanted"
+  elif [[ ! -e $run/held ]]; then
+    rm -f -- "$run/wanted"
+  fi
+}
+
+# At the watcher's start.
+cmd_resume() {
+  set_user "$1"
+  serialise
+  if [[ ! -e $run/wanted ]] || ! chosen; then return 0; fi
+  engine_runs || start_engine
+}
+
+# Between the full rounds: has the VPN's own flow moved? Some moves (a roaming
+# WireGuard peer, a new server set in place) make no event.
+cmd_follow() {
+  local index="" stamped="" flows="" now
+  [[ -z ${PKEXEC_UID:-} ]] || die "only the watcher runs this"
+  set_user "$1"
+  [[ $(engine_state) == active ]] || return 0
+  [[ -r $run/pin ]] || return 0
+  { read -r index stamped; flows="$(cat)"; } <"$run/pin" || return 0
+  [[ $index =~ ^[0-9]+$ ]] && chosen || return 0
+  assess
+  if [[ $S == good && $T_INDEX == "$index" && $T_ALIAS == "$stamped" ]]; then
+    now="$(transport "$index")" || now=unknown
+    [[ $now != "$flows" ]] || return 0
+  fi
+  cmd_reconcile "$1"
+}
+
+users() {
+  local file name
+  for file in "$conf"/*/vpn.json; do
+    [[ -e $file ]] || continue
+    name="${file%/vpn.json}"
+    echo "${name##*/}"
+  done
+}
+# Whether a monitor's line can have changed a lock: all of them but nftables
+# changes to other people's tables.
+matters() { # line
+  case $1 in
+    "add "* | "delete "* | "flush "* | "insert "* | "replace "* | "destroy "* | "create "* | "update "* | "reset "* | "# "*)
+      [[ $1 == *echo_torrent_* || $1 == "flush ruleset"* ]] ;;
+    *) [[ -n $1 ]] ;;
+  esac
+}
+# Monotonic seconds from /proc/uptime (never jumps when wall clock steps).
+# Sets REPLY without forking.
+mono_now() {
+  local u _
+  read -r u _ </proc/uptime
+  REPLY=${u%%.*}
+}
+cmd_watch() {
+  local line n name now pid pids=()
+  [[ -z ${PKEXEC_UID:-} ]] || die "only the watcher's unit runs this"
+  # Its end stops every engine (BindsTo=); those that ran are started again.
+  for name in $(users); do
+    "$BASH" -p "$0" resume "$name" || say "couldn't start $name's engine again"
+  done
+  # Events of all that can change a lock. A monitor that ends is started again
+  # and everything looked at anew; if they keep ending, this does too, and the
+  # engines with it: none runs unwatched.
+  mono_now
+  local ended=0 since=$REPLY round=reconcile full=$REPLY waited status
+  while :; do
+    exec 3< <(
+      ip -4 -o monitor link address route rule &
+      nft monitor 2>/dev/null &
+      findmnt --poll --noheadings -o ACTION,TARGET &
+      wait -n || true
+      # shellcheck disable=SC2046 # one word a job
+      kill $(jobs -p) 2>/dev/null || true
+      echo ECHO-LOCK-DEAD
+    )
+    while :; do
+      pids=()
+      for name in $(users); do
+        # Run each user's round in parallel so one slow-stopping engine never
+        # stalls another user's lock reconciliation. serialise locks per user.
+        (
+          "$BASH" -p "$0" "$round" "$name" || {
+            say "couldn't bring $name's engine in line; it is stopped"
+            systemctl stop "echo-torrent-engine@$name.service" || say "couldn't stop it"
+            "$BASH" -p "$0" explain "$name" "Echo couldn't check the VPN lock, so the engine was stopped. Press Apply to try again" || true
+          }
+        ) &
+        pids+=("$!")
+      done
+      for pid in "${pids[@]}"; do
+        wait "$pid" || true
+      done
+      # Without an event that matters: the flow is looked at every two seconds,
+      # and all of it every half minute. Status 1 is the end of the stream, above
+      # 128 a timeout.
+      round=follow
+      mono_now
+      waited=$REPLY
+      while :; do
+        mono_now
+        ((REPLY - waited < 2)) || break
+        line="" status=0
+        read -r -t 1 -u 3 line || status=$?
+        ((status != 1)) && [[ $line != ECHO-LOCK-DEAD ]] || break 2
+        if ((status == 0)) && matters "$line"; then
+          round=reconcile
+          break
+        fi
+      done
+      # The rest of the same change, but never for long.
+      if [[ $round == reconcile ]]; then
+        for ((n = 0; n < 40; n++)); do
+          status=0
+          read -r -t 0.02 -u 3 line || status=$?
+          ((status == 0)) || break
+          [[ $line != ECHO-LOCK-DEAD ]] || break 2
+        done
+      fi
+      mono_now
+      now=$REPLY
+      ((now - full < 30)) || round=reconcile
+      [[ $round != reconcile ]] || full=$now
+    done
+    exec 3<&-
+    mono_now
+    ((REPLY - since < 60)) || { ended=0; since=$REPLY; }
+    ((++ended <= 5)) || die "lost sight of the system"
+    say "a monitor ended; starting them again"
+    sleep 0.2
+  done
+}
+
+command="${1:-}"
+(($#)) && shift
+case "$command" in
+  setup) cmd_setup "$@" ;;
+  approve) cmd_approve "$@" ;;
+  folders) cmd_folders "$@" ;;
+  use) (($# == 1)) || die "use needs USER:ID"; cmd_use "$1" ;;
+  verify) (($# == 1)) || die "verify needs a user"; cmd_verify "$1" ;;
+  confirm) (($# == 1)) || die "confirm needs a user"; cmd_confirm "$1" ;;
+  drop) cmd_drop ;;
+  follow) (($# == 1)) || die "follow needs a user"; cmd_follow "$1" ;;
+  explain)
+    (($# == 2)) && [[ -z ${PKEXEC_UID:-} ]] || die "only the watcher runs this"
+    set_user "$1"
+    # Stopped, not by you: brought back once all is well again.
+    [[ ! -e $run/wanted ]] || echo | put "$run/held"
+    explain "$2"
+    ;;
+  watch) cmd_watch ;;
+  reconcile) (($# == 1)) || die "reconcile needs a user"; cmd_reconcile "$1" ;;
+  resume) (($# == 1)) || die "resume needs a user"; [[ -z ${PKEXEC_UID:-} ]] || die "only the watcher runs this"; cmd_resume "$1" ;;
+  *) die "usage: echo-lock setup|approve|folders" ;;
+esac

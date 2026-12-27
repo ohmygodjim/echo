@@ -129,7 +129,16 @@ void Translator::reload() {
         m_watcher.addPath(m_languageFile);
 
     // Catalogs are compiled in, so only a different language needs a reload.
-    const QString language = readLanguage(m_languageFile);
+    // Without Omarchy's language file, fall back cleanly to the system locale.
+    QString language = readLanguage(m_languageFile);
+    if (!QFileInfo::exists(m_languageFile)) {
+        const QString sys = QLocale::system().name().replace('_', '-');
+        const QString base = sys.section('-', 0, 0);
+        if (QFileInfo::exists(m_catalogDirectory + "/" + sys + ".json"))
+            language = sys;
+        else if (QFileInfo::exists(m_catalogDirectory + "/" + base + ".json"))
+            language = base;
+    }
     if (language == this->language())
         return;
 

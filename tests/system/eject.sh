@@ -29,14 +29,14 @@ set_up
 tunnel_down; tunnel_with_peer
 make_settings "$HOME_DIR" "$DL" 10.14.0.2 2001:db8::1 '"dht-enabled":false,"utp-enabled":false,"download-queue-enabled":false'
 make_source web.bin $((700 * 1000 * 1000))
-python3 -I "$PEER" make "$SRC/web.bin" --webseed http://$PEER_ADDR:8000/web.bin >/dev/null
+python3 -I "$PEER" make "$SRC/web.bin" --webseed http://10.14.0.3:8000/web.bin >/dev/null
 make_source seeding.bin 4000000
 make_source paused.bin 3000000
 WEB=$(hash_of web.bin) SEEDING=$(hash_of seeding.bin) PAUSED=$(hash_of paused.bin)
 add() { # NAME [extra params]
   rpc torrent_add "{\"metainfo\":\"$(base64 -w0 "$SRC/$1.torrent")\"${2:+,$2}}" >/dev/null
 }
-ns_web() { sudo ip netns exec "$NS-peer" setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups python3 -I "$PEER" web "$SRC" $PEER_ADDR 8000 1500000; }
+ns_web() { sudo ip netns exec "$NS-peer" setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups python3 -I "$PEER" web "$SRC" 10.14.0.3 8000 1500000; }
 ns_web >>"$W/web.log" 2>&1 &
 web=$!
 

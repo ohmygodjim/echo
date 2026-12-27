@@ -97,10 +97,19 @@ PortalFilePicker::~PortalFilePicker() {
 }
 
 void PortalFilePicker::openTorrent() {
+    open(false);
+}
+
+void PortalFilePicker::openFolder() {
+    open(true);
+}
+
+void PortalFilePicker::open(bool folder) {
     // A request whose Response never arrives (the portal crashed or was
     // killed with the dialog up) must not wedge every later dialog behind it.
     closePendingRequest();
     clearPending();
+    m_folder = folder;
 
     QDBusConnection bus = QDBusConnection::sessionBus();
     // A plain message rather than QDBusInterface, whose constructor blocks on
@@ -124,10 +133,15 @@ void PortalFilePicker::openTorrent() {
     QVariantMap options;
     options.insert(QStringLiteral("handle_token"), token);
     options.insert(QStringLiteral("modal"), true);
-    options.insert(QStringLiteral("multiple"), true);
     options.insert(QStringLiteral("current_folder"), portalPathBytes(startFolder()));
-    options.insert(QStringLiteral("filters"), QVariant::fromValue(PortalFileFilters{torrentFilter(tr("Torrent files"))}));
-    call << QString() << tr("Choose a .torrent file") << options;
+    if (folder) {
+        options.insert(QStringLiteral("directory"), true);
+    } else {
+        options.insert(QStringLiteral("multiple"), true);
+        options.insert(QStringLiteral("filters"),
+                       QVariant::fromValue(PortalFileFilters{torrentFilter(tr("Torrent files"))}));
+    }
+    call << QString() << (folder ? tr("Choose a folder") : tr("Choose a .torrent file")) << options;
 
     const int generation = ++m_pendingGeneration;
     auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(call), this);
@@ -186,8 +200,12 @@ void PortalFilePicker::handleResponse(uint response, const QVariantMap &results)
     if (response != 0)
         return;
     const QStringList uris = results.value(QStringLiteral("uris")).toStringList();
-    for (const QString &uri : uris)
-        emit selected(QUrl(uri));
+    for (const QString &uri : uris) {
+        if (m_folder)
+            emit folderSelected(QUrl(uri));
+        else
+            emit selected(QUrl(uri));
+    }
 }
 
 void PortalFilePicker::clearPending() {

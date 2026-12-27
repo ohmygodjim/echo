@@ -9,7 +9,7 @@
 class Session;
 
 struct Command {
-    enum Kind { Gui, Status, Pause, Resume, PauseAll, ResumeAll, Eject, EngineCheck, Prepare, Help, Version, Invalid };
+    enum Kind { Gui, Status, Pause, Resume, PauseAll, ResumeAll, Eject, EngineCheck, SelfTest, Prepare, Help, Version, Invalid };
     Kind kind = Gui;
     QString hash;        // for Pause and Resume
     QStringList targets; // magnet links and absolute .torrent paths, for Gui

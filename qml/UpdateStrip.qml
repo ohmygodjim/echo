@@ -25,6 +25,7 @@ Rectangle {
 
     readonly property string updateState: strip.updates ? String(strip.updates.state) : "idle"
     readonly property var items: strip.updates && strip.updates.items ? strip.updates.items : []
+    readonly property bool isPackaged: Boolean(strip.updates && strip.updates.packaged === true)
     readonly property var firstItem: {
         for (let i = 0; i < strip.items.length; i++) {
             if (strip.items[i] && strip.items[i]["kind"] === "system")
@@ -123,6 +124,11 @@ Rectangle {
             // which of its cases this is.
             text: {
                 if (strip.updateState === "available" && strip.itemKind !== "system") {
+                    if (strip.isPackaged) {
+                        if (strip.isSecurity)
+                            return qsTr("Security update: %1 %2 — update through your package manager").arg(strip.itemName).arg(strip.itemLatest)
+                        return qsTr("%1 %2 available via system update").arg(strip.itemName).arg(strip.itemLatest)
+                    }
                     if (strip.isSecurity)
                         return qsTr("Security update: %1 %2").arg(strip.itemName).arg(strip.itemLatest)
                     return qsTr("%1 %2 available (from %3)").arg(strip.itemName).arg(strip.itemLatest).arg(strip.itemCurrent)
@@ -163,7 +169,7 @@ Rectangle {
 
         AccentButton {
             visible: !strip.needsFinishing
-                     && (strip.updateState === "available" || strip.updateState === "failed")
+                     && ((strip.updateState === "available" && !strip.isPackaged) || strip.updateState === "failed")
             text: strip.updateState === "failed" ? qsTr("Retry") : (strip.isSecurity ? qsTr("Update now") : qsTr("Update"))
             fontPixelSize: Math.max(10, Theme.textSize - 2)
             onClicked: {

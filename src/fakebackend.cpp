@@ -1,5 +1,7 @@
 #include "fakebackend.h"
 
+#include "rootside.h"
+
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QFileInfo>
@@ -12,6 +14,22 @@ constexpr qint64 MiB = 1024 * 1024;
 constexpr qint64 GiB = 1024 * MiB;
 const QString downloads = "/run/media/demo/Library/Downloads";
 const QString films = "/run/media/demo/Library/Movies";
+const QString internalDownloads = "/home/demo/Downloads";
+constexpr int kStep = 600; // how long a pretend action takes
+
+Tunnel tunnelOf(const QString &interface, const QString &provider, bool connected, const QString &location = {},
+                bool canConnect = true) {
+    Tunnel t;
+    t.interface = interface;
+    t.provider = provider;
+    t.kind = "wireguard";
+    t.connected = connected;
+    t.carriesPublicRoute = connected;
+    t.usable = true;
+    t.canConnect = canConnect;
+    t.location = location;
+    return t;
+}
 
 QString hashOf(const QString &text) {
     return QString::fromLatin1(QCryptographicHash::hash(text.toUtf8(), QCryptographicHash::Sha1).toHex());
@@ -44,7 +62,10 @@ TorrentData torrent(const QString &name, TorrentState state, qint64 size, double
 
 QStringList FakeBackend::scenarios() {
     return {"empty", "normal", "preparing", "vpn-down", "drive-missing", "engine-stopped", "error", "exposed", "pending", "many",
-            "filling", "drive-returns", "vpn-back", "renamed", "rename-offer"};
+            "filling", "drive-returns", "vpn-back", "renamed", "rename-offer",
+            "first-run-one", "first-run-many", "first-run-none", "vpn-nord", "vpn-unmanaged", "vpn-pending",
+            "vpn-applying", "vpn-mismatch", "vpn-notraffic", "vpn-failed", "vpn-unfiltered", "vpn-cancelled", "only-meshnet",
+            "only-tailscale", "folders-pending", "ssd-minimal"};
 }
 
 FakeBackend::FakeBackend(const QString &scenario, QObject *parent) : Backend(parent), m_scenario(scenario) {
@@ -54,8 +75,11 @@ FakeBackend::FakeBackend(const QString &scenario, QObject *parent) : Backend(par
 
 void FakeBackend::start() {
     load();
-    publish();
-    emit vpnChanged(m_vpn);
+    publishEngine();
+    publishVpn();
+    publishSetup();
+    emit torrentsChanged(m_torrents);
+    publishRenames();
     m_timer.start();
     emit ready();
 }
@@ -67,17 +91,31 @@ void FakeBackend::load() {
     m_engine.driveMounted = true;
     m_engine.driveName = "Library";
     m_engine.freeBytes = 412 * GiB;
-    m_vpn = {};
-    m_vpn.connected = true;
-    m_vpn.locked = true;
-    m_vpn.location = "Amsterdam";
-    m_vpn.statusText = tr("Protected through %1").arg(m_vpn.location);
+    loadVpn();
+    m_setup = {};
+    m_setup.downloadDir = downloads;
+    m_setup.downloadDirOnRemovable = true;
+    m_setup.downloadDirNeedsPrealloc = true;
+    m_setup.filmsEnabled = true;
+    m_setup.filmsDir = films;
     m_torrents.clear();
     m_details.clear();
     m_renames.clear();
 
     if (m_scenario == "empty")
         return;
+    // Nothing set up yet, and nothing to show.
+    if (m_scenario.startsWith("first-run-") || m_scenario.startsWith("only-")) {
+        m_engine.state = Engine::Stopped;
+        m_engine.stateText = tr("The engine is stopped");
+        m_engine.driveName.clear();
+        m_setup.needsSetup = true;
+        m_setup.downloadDir = internalDownloads;
+        m_setup.downloadDirOnRemovable = m_setup.downloadDirNeedsPrealloc = false;
+        m_setup.filmsEnabled = false;
+        m_setup.filmsDir.clear();
+        return;
+    }
     // A long list, a third of it moving, to scroll through.
     if (m_scenario == "many") {
         for (int i = 0; i < 300; ++i) {
@@ -152,8 +190,39 @@ void FakeBackend::load() {
         m_renames = {{film.hash, done ? "renamed" : "offer", from, to, done ? "" : "videos", false, false, false, 1}};
     }
 
+    if (m_scenario == "folders-pending")
+        m_setup.foldersPendingApply = true;
+    // An internal disk, films off: nothing about drives to show.
+    if (m_scenario == "ssd-minimal") {
+        m_engine.driveName.clear();
+        m_setup = {};
+        m_setup.downloadDir = internalDownloads;
+        for (TorrentData &t : m_torrents)
+            t.folder = internalDownloads;
+    }
+    // Running, with the lock not holding: nothing moves.
+    if (m_scenario == "vpn-unmanaged" || m_scenario == "vpn-mismatch" || m_scenario == "vpn-notraffic"
+        || m_scenario == "vpn-failed" || m_scenario == "vpn-applying" || m_scenario == "vpn-unfiltered") {
+        m_engine.vpnBlocked = true;
+        m_vpn.locked = false;
+        for (TorrentData &t : m_torrents) {
+            t.downRate = t.upRate = 0;
+            t.peers = 0;
+            t.eta = -1;
+        }
+        if (m_scenario == "vpn-failed") {
+            m_engine.state = Engine::Error;
+            m_engine.stateText = tr("The engine stopped unexpectedly");
+            m_engine.vpnBlocked = false;
+        } else if (m_scenario == "vpn-applying") {
+            m_engine.state = Engine::Starting;
+            m_engine.stateText = tr("Starting the engine…");
+        }
+    }
+
     if (m_scenario == "vpn-down") {
         m_engine.vpnBlocked = true;
+
         m_vpn.connected = false;
         m_vpn.location.clear();
         m_vpn.statusText = tr("VPN is off, so torrents are held back");
@@ -167,14 +236,23 @@ void FakeBackend::load() {
         m_vpn.locked = false;
         m_vpn.exposed = true;
         m_vpn.statusText = tr("This engine isn't tied to the VPN, so torrent traffic can go outside it");
+        // Never "on", and only "on" shows anything moving.
+        for (TorrentData &t : m_torrents) {
+            t.downRate = t.upRate = 0;
+            t.peers = 0;
+            t.eta = -1;
+        }
     }
     // The tunnel was made anew and the engine hasn't been restarted since.
     if (m_scenario == "vpn-back") {
         m_engine.vpnBlocked = true;
         m_vpn.locked = false;
         m_vpn.statusText = tr("The VPN is back, but the engine has to be restarted to use it");
-        for (TorrentData &t : m_torrents)
+        for (TorrentData &t : m_torrents) {
             t.downRate = t.upRate = 0;
+            t.peers = 0;
+            t.eta = -1;
+        }
     }
     if (m_scenario == "drive-missing" || m_scenario == "drive-returns") {
         m_engine.driveMounted = false;
@@ -188,7 +266,276 @@ void FakeBackend::load() {
     }
 }
 
+void FakeBackend::loadVpn() {
+    m_vpn = {};
+    m_vpn.configured = true;
+    m_vpn.connected = m_vpn.locked = true;
+    m_vpn.interfaceName = "surfshark0";
+    m_vpn.providerName = "Surfshark";
+    m_vpn.location = "Amsterdam";
+    m_vpn.canConnect = true;
+    Tunnel surfshark = tunnelOf("surfshark0", "Surfshark", true, "Amsterdam");
+    surfshark.approved = true;
+    m_vpn.detected = {surfshark};
+    m_vpn.statusText = tr("Protected through %1").arg(m_vpn.location);
+
+    const Tunnel nord = tunnelOf("nordlynx", "NordVPN", true, "London");
+    const auto lockedToNord = [this, nord] {
+        Tunnel approved = nord;
+        approved.approved = true;
+        m_vpn.detected = {approved};
+        m_vpn.interfaceName = nord.interface;
+        m_vpn.providerName = nord.provider;
+        m_vpn.location = nord.location;
+        m_vpn.statusText = tr("Protected through %1").arg(m_vpn.location);
+    };
+    const auto unconfigured = [this](const QList<Tunnel> &detected) {
+        m_vpn = {};
+        m_vpn.detected = detected;
+        m_vpn.statusText = tr("No VPN is set");
+    };
+    const auto unusable = [](const QString &interface, const QString &provider, const QString &kind,
+                             const QString &reason) {
+        Tunnel t = tunnelOf(interface, provider, true, {}, false);
+        t.kind = kind;
+        t.carriesPublicRoute = t.usable = false;
+        t.unusableReason = reason;
+        return t;
+    };
+
+    if (m_scenario == "first-run-one") {
+        unconfigured({nord});
+    } else if (m_scenario == "first-run-many") {
+        Tunnel openVpn = tunnelOf("nordtun", "NordVPN", false);
+        openVpn.kind = "ovpn";
+        unconfigured({nord, openVpn, tunnelOf("surfshark0", "Surfshark", false),
+                      unusable("wg-office", {}, "wireguard",
+                               tr("Only some addresses go through it, so it can't carry Echo's traffic"))});
+    } else if (m_scenario == "first-run-none") {
+        unconfigured({});
+    } else if (m_scenario == "only-meshnet") {
+        unconfigured({unusable("nordlynx", "NordVPN", "wireguard",
+                               tr("Only Meshnet is on, which doesn't carry internet traffic"))});
+    } else if (m_scenario == "only-tailscale") {
+        unconfigured({unusable("tailscale0", "Tailscale", "tun",
+                               tr("Tailscale without an exit node doesn't carry internet traffic"))});
+    } else if (m_scenario == "vpn-nord" || m_scenario == "vpn-mismatch" || m_scenario == "vpn-notraffic"
+               || m_scenario == "vpn-failed" || m_scenario == "vpn-unfiltered") {
+        lockedToNord();
+        if (m_scenario == "vpn-mismatch")
+            m_vpn.statusText = tr("The VPN lock doesn't match the tunnel, so torrents are stopped");
+        else if (m_scenario == "vpn-notraffic")
+            m_vpn.statusText = tr("The VPN is connected, but nothing gets through");
+        else if (m_scenario == "vpn-failed" || m_scenario == "vpn-unfiltered")
+            m_vpn.statusText = tr("The VPN lock failed to start, so nothing can leave");
+    } else if (m_scenario == "vpn-unmanaged") {
+        Tunnel wg = tunnelOf("wg0", {}, false, {}, false);
+        wg.approved = true;
+        m_vpn.detected = {wg};
+        m_vpn.interfaceName = wg.interface;
+        m_vpn.providerName.clear();
+        m_vpn.location.clear();
+        m_vpn.connected = m_vpn.canConnect = false;
+        m_vpn.statusText = tr("VPN is off, so torrents are held back");
+    } else if (m_scenario == "vpn-pending" || m_scenario == "vpn-cancelled") {
+        m_vpn.detected << nord;
+        m_vpn.selectedInterface = nord.interface;
+    } else if (m_scenario == "vpn-applying") {
+        m_vpn.detected << nord;
+        m_vpn.selectedInterface = nord.interface;
+        m_vpn.applying = true;
+        m_vpn.applyMessage = tr("Locking Echo to %1…").arg(nord.provider);
+        m_vpn.statusText = m_vpn.applyMessage;
+    }
+}
+
+// As the real one decides it (lockstate.h), from invented evidence.
+void FakeBackend::publishVpn() {
+    Lock::Evidence evidence;
+    evidence.configured = m_vpn.configured;
+    evidence.applying = m_vpn.applying;
+    evidence.startFailed = m_engine.state == Engine::Error;
+    evidence.present = m_vpn.connected;
+    evidence.lockedIndex = 7;
+    evidence.currentIndex = m_scenario == "vpn-mismatch" || m_scenario == "vpn-back" ? 8 : 7;
+    evidence.route = Lock::Check::Passed;
+    evidence.probe = m_scenario == "vpn-notraffic" ? Lock::Check::Failed : Lock::Check::Passed;
+    evidence.table = m_scenario == "vpn-unfiltered" ? Lock::Check::Failed : Lock::Check::Passed;
+    evidence.unit = Lock::Check::Passed;
+    evidence.engineUp = m_engine.state != Engine::Stopped && m_engine.state != Engine::Error;
+    evidence.engineTied = m_vpn.locked && !m_engine.vpnBlocked;
+    evidence.exposed = m_vpn.exposed;
+    m_vpn.lockState = Lock::state(evidence);
+    emit vpnChanged(m_vpn);
+}
+
+void FakeBackend::publishSetup() {
+    emit setupChanged(m_setup);
+}
+
+const Tunnel *FakeBackend::tunnel(const QString &interface) const {
+    for (const Tunnel &t : m_vpn.detected)
+        if (t.interface == interface)
+            return &t;
+    return nullptr;
+}
+
+void FakeBackend::follow(const QString &interface) {
+    const Tunnel *t = tunnel(interface);
+    m_vpn.connected = t && t->connected;
+    m_vpn.canConnect = t && t->canConnect;
+    m_vpn.location = t && t->connected ? t->location : QString();
+}
+
+void FakeBackend::lockTo(const QString &interface) {
+    const Tunnel *found = tunnel(interface);
+    if (!found)
+        return;
+    m_vpn.providerName = found->provider;
+    m_vpn.interfaceName = interface;
+    m_vpn.selectedInterface.clear();
+    for (Tunnel &t : m_vpn.detected)
+        if (t.interface == interface)
+            t.approved = true;
+    follow(interface);
+    m_vpn.configured = true;
+    m_vpn.locked = m_vpn.connected;
+    m_engine.vpnBlocked = !m_vpn.connected;
+    m_engine.state = Engine::Ready;
+    m_engine.stateText = tr("Ready");
+    m_vpn.statusText = !m_vpn.connected            ? tr("VPN is off, so torrents are held back")
+                       : m_vpn.location.isEmpty() ? tr("VPN connected")
+                                                  : tr("Protected through %1").arg(m_vpn.location);
+}
+
+void FakeBackend::detectVpns() {
+    publishVpn();
+}
+
+void FakeBackend::selectInterface(const QString &interface) {
+    // Before setup the VPN shown is the one picked.
+    if (!m_vpn.configured) {
+        m_vpn.selectedInterface = interface;
+        follow(interface);
+    } else {
+        m_vpn.selectedInterface = interface == m_vpn.interfaceName ? QString() : interface;
+    }
+    publishVpn();
+}
+
+void FakeBackend::applyLock() {
+    const QString wanted = m_vpn.selectedInterface.isEmpty() ? m_vpn.interfaceName : m_vpn.selectedInterface;
+    const Tunnel *found = tunnel(wanted);
+    if (!found || !found->usable)
+        return emit applyFinished(false, tr("That VPN can't be used"));
+    const VpnStatus before = m_vpn;
+    const EngineStatus engineBefore = m_engine;
+    const QString name = found->provider.isEmpty() ? wanted : found->provider;
+    m_vpn.applying = true;
+    m_vpn.applyMessage = tr("Locking Echo to %1…").arg(name);
+    publishVpn();
+    QTimer::singleShot(kStep, this, [this, wanted, name, before, engineBefore] {
+        if (m_scenario == "vpn-cancelled") {
+            m_vpn = before;
+            m_engine = engineBefore;
+            publishVpn();
+            return emit applyFinished(false, tr("Cancelled. Nothing was changed"));
+        }
+        m_scenario = "normal";
+        m_vpn.applying = false;
+        m_vpn.applyMessage.clear();
+        lockTo(wanted);
+        publish();
+        publishVpn();
+        emit applyFinished(true, tr("Echo is locked to %1").arg(name));
+    });
+}
+
+void FakeBackend::changeFolders() {
+    m_setup.lastError.clear();
+    // Before setup nothing is waiting: runSetup takes what it is given.
+    if (!m_setup.needsSetup)
+        m_setup.foldersPendingApply = true;
+    publishSetup();
+}
+
+void FakeBackend::setDownloadDir(const QString &path) {
+    if (!RootSide::validFolder(path)) {
+        m_setup.lastError = tr("That folder can't be used");
+        return publishSetup();
+    }
+    m_setup.downloadDir = path;
+    changeFolders();
+}
+
+void FakeBackend::setFilmsEnabled(bool on) {
+    m_setup.filmsEnabled = on;
+    changeFolders();
+}
+
+void FakeBackend::setFilmsDir(const QString &path) {
+    if (!RootSide::validFolder(path)) {
+        m_setup.lastError = tr("That folder can't be used");
+        return publishSetup();
+    }
+    m_setup.filmsDir = path;
+    changeFolders();
+}
+
+void FakeBackend::browseDownloadDir() {
+    QTimer::singleShot(0, this, [this] { emit downloadDirChosen(internalDownloads + "/Torrents"); });
+}
+
+void FakeBackend::browseFilmsDir() {
+    QTimer::singleShot(0, this, [this] { emit filmsDirChosen(QStringLiteral("/home/demo/Films")); });
+}
+
+void FakeBackend::runSetup(const QString &interface, const QString &, const QString &downloadDir, bool filmsEnabled,
+                           const QString &filmsDir) {
+    const Tunnel *found = tunnel(interface);
+    if (!found || !found->usable || RootSide::setupArguments(interface, downloadDir, filmsEnabled, filmsDir).isEmpty()) {
+        m_setup.lastError = tr("Choose a VPN and a folder that can be used. No system files were changed");
+        publishSetup();
+        return emit setupFinished(false, m_setup.lastError);
+    }
+    m_setup.applying = true;
+    m_setup.lastError.clear();
+    m_setup.applyMessage = tr("Locking Echo to %1 and starting engine…")
+                               .arg(found->provider.isEmpty() ? interface : found->provider);
+    publishSetup();
+    QTimer::singleShot(kStep, this, [this, interface, downloadDir, filmsEnabled, filmsDir] {
+        m_setup.applying = false;
+        m_setup.applyMessage.clear();
+        if (m_scenario == "vpn-cancelled") {
+            m_setup.lastError = tr("Setup was not finished. No system files were changed");
+            publishSetup();
+            return emit setupFinished(false, m_setup.lastError);
+        }
+        m_setup.needsSetup = false;
+        m_setup.downloadDir = downloadDir;
+        m_setup.filmsEnabled = filmsEnabled;
+        m_setup.filmsDir = filmsEnabled ? filmsDir : QString();
+        m_scenario = "empty";
+        lockTo(interface);
+        publish();
+        publishVpn();
+        publishSetup();
+        emit setupFinished(true, tr("Echo is set up"));
+    });
+}
+
+void FakeBackend::applyFolders() {
+    QTimer::singleShot(kStep, this, [this] {
+        if (m_scenario == "vpn-cancelled")
+            return emit foldersFinished(false, tr("Cancelled. Nothing was changed"));
+        m_setup.foldersPendingApply = false;
+        publishSetup();
+        emit foldersFinished(true, tr("The folders are allowed"));
+    });
+}
+
 void FakeBackend::publishEngine() {
+
     m_engine.downRate = m_engine.upRate = 0;
     for (const TorrentData &t : std::as_const(m_torrents)) {
         m_engine.downRate += t.downRate;
@@ -218,6 +565,7 @@ void FakeBackend::returnDrive() {
     m_scenario = "normal";
     load();
     publish();
+    publishVpn();
     emit driveReturned(m_engine.driveName);
 }
 
@@ -245,7 +593,8 @@ void FakeBackend::tick() {
     ++m_ticks;
     if (m_scenario == "drive-returns" && m_ticks >= 3)
         return returnDrive();
-    if (m_engine.state != Engine::Ready || !m_engine.driveMounted || !m_vpn.connected || m_engine.vpnBlocked)
+    if (m_engine.state != Engine::Ready || !m_engine.driveMounted || !m_vpn.connected || m_engine.vpnBlocked
+        || m_vpn.lockState != Lock::State::On)
         return;
     fill();
     for (int i = 0; i < m_torrents.size(); ++i) {
@@ -320,7 +669,8 @@ void FakeBackend::startEngine() {
         m_scenario = "normal";
         load();
         publish();
-        emit vpnChanged(m_vpn);
+        publishVpn();
+        publishSetup();
         emit actionFinished("startEngine", true, tr("Engine started"));
     });
 }
@@ -331,7 +681,8 @@ void FakeBackend::stopEngine() {
     m_scenario = "engine-stopped";
     load();
     publish();
-    emit vpnChanged(m_vpn);
+    publishVpn();
+    publishSetup();
     emit actionFinished("stopEngine", true, tr("Engine stopped"));
 }
 
@@ -530,20 +881,34 @@ void FakeBackend::setOption(const QString &hash, const QString &key, const QVari
 }
 
 void FakeBackend::connectVpn() {
+    if (!m_vpn.canConnect) {
+        m_vpn.connectError = tr("Echo can't connect this VPN. Connect it yourself");
+        publishVpn();
+        return emit actionFinished("connectVpn", false, m_vpn.connectError);
+    }
+    m_vpn.connectError.clear();
     m_vpn.connecting = true;
     m_vpn.statusText = tr("Connecting…");
-    emit vpnChanged(m_vpn);
+    publishVpn();
     QTimer::singleShot(600, this, [this] {
+        const QString interface = m_vpn.selectedInterface.isEmpty() ? m_vpn.interfaceName : m_vpn.selectedInterface;
         m_vpn.connecting = false;
         m_vpn.connected = true;
+        m_vpn.locked = m_vpn.configured;
         m_engine.vpnBlocked = false;
-        m_vpn.location = "Amsterdam";
+        for (Tunnel &t : m_vpn.detected)
+            if (t.interface == interface) {
+                t.connected = t.carriesPublicRoute = true;
+                if (t.location.isEmpty())
+                    t.location = "Amsterdam";
+                m_vpn.location = t.location;
+            }
         m_vpn.statusText = tr("Protected through %1").arg(m_vpn.location);
         for (TorrentData &t : m_torrents)
             if (t.state == TorrentState::Downloading || t.state == TorrentState::Seeding)
                 go(t);
-        emit vpnChanged(m_vpn);
         publish();
+        publishVpn();
         emit actionFinished("connectVpn", true, tr("VPN connected"));
     });
 }
@@ -624,6 +989,8 @@ MovieSuggestion FakeBackend::suggestMovie(const QString &hash, const QString &fo
 }
 
 void FakeBackend::moveMovie(const QString &hash, const QString &folderName) {
+    if (!m_setup.filmsEnabled)
+        return emit actionFinished("move", false, tr("Organising films is off"));
     QTimer::singleShot(500, this, [this, hash, folderName] {
         const MovieSuggestion s = suggestMovie(hash, folderName);
         TorrentData *t = find(hash);
@@ -636,7 +1003,13 @@ void FakeBackend::moveMovie(const QString &hash, const QString &folderName) {
         if (problem.isEmpty()) {
             m_moved << s.folderName;
             t->folder = s.targetPath;
+            t->filed = true;
             t->name = s.folderName;
+            if (const auto known = m_details.find(hash); known != m_details.end()) {
+                known->info.insert("name", t->name);
+                known->info.insert("folder", t->folder);
+                known->files[0].name = t->name;
+            }
             publish();
         }
         emit movieMoved(hash, problem.isEmpty(), problem.isEmpty() ? s.targetPath : QString(), message);

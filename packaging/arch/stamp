@@ -1,0 +1,31 @@
+#!/bin/bash
+# Fills the PKGBUILD in for a release and writes .SRCINFO. The version must be
+# the one this checkout says; the engine's checksum is of the release tarball it
+# pins, downloaded here and compared with the pinned commit.
+#
+#   packaging/arch/stamp VERSION
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$here/../.."
+die() { echo "stamp: $*" >&2; exit 1; }
+[[ $# == 1 && $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "usage: packaging/arch/stamp VERSION"
+version="$1"
+grep -qF "setApplicationVersion(\"$version\")" "$root/src/main.cpp" || die "the source says another version"
+
+engine="$(sed -n 's/^set(ENGINE_VERSION "\([0-9.]*\)").*/\1/p' "$root/engine/version.cmake")"
+commit="$(sed -n 's/^set(ENGINE_COMMIT "\([0-9a-f]\{40\}\)").*/\1/p' "$root/engine/version.cmake")"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+curl -sSfL --max-time 600 -o "$work/engine.tar.xz" \
+  "https://github.com/transmission/transmission/releases/download/$engine/transmission-$engine.tar.xz"
+[[ $(tar -xOf "$work/engine.tar.xz" "transmission-$engine/REVISION") == "$commit" ]] ||
+  die "Transmission's $engine release isn't the pinned commit"
+sum="$(sha256sum <"$work/engine.tar.xz" | cut -c1-64)"
+key="$(awk '/^ssh-ed25519/ { print $1 " " $2; exit }' "$root/share/echo-release.pub")"
+
+release="$(sed -n 's/^pkgver=//p' "$here/PKGBUILD")"
+[[ $release == "$version" ]] || sed -i 's/^pkgrel=.*/pkgrel=1/' "$here/PKGBUILD"
+sed -i -e "s/^pkgver=.*/pkgver=$version/" -e "s/^_engine=.*/_engine=$engine/" \
+  -e "s|^_key=.*|_key='$key'|" -e "s/^            '[0-9a-f]\{64\}')\$/            '$sum')/" "$here/PKGBUILD"
+(cd "$here" && makepkg --printsrcinfo >.SRCINFO)
+echo "Stamped $version (engine $engine). Build it with makepkg -s before publishing."

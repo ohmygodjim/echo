@@ -15,6 +15,7 @@ Rectangle {
     property string selectedHash: ""
     property bool selectedFinished: false
     property bool selectedPending: false
+    property bool filmsEnabled: true
     property string offered: ""
     property bool rightToLeft: false
     property color surfaceColor: ColorUtil.surfaceElevated(Theme.background, Theme.foreground, Theme.light, Theme.colors.lighter_background)
@@ -128,7 +129,10 @@ Rectangle {
                 model: [qsTr("Info"), qsTr("Files"), qsTr("Peers"), qsTr("Options")]
                 delegate: AbstractButton {
                     id: tabItem
+                    Accessible.role: Accessible.PageTab
                     Accessible.name: tabItem.modelData
+                    Accessible.checkable: true
+                    Accessible.checked: drawer.activeTab === tabItem.index
                     required property int index
                     required property string modelData
                     Layout.fillWidth: true
@@ -205,7 +209,7 @@ Rectangle {
                     ColumnLayout {
                         id: renameCard
                         readonly property string phase: drawer.renameInfo.state !== undefined ? drawer.renameInfo.state : ""
-                        visible: renameCard.phase === "renamed" || renameCard.phase === "offer"
+                        visible: drawer.filmsEnabled && (renameCard.phase === "renamed" || renameCard.phase === "offer")
                         Layout.fillWidth: true
                         spacing: 6
 
@@ -265,7 +269,7 @@ Rectangle {
 
                     // Inline Move to Movies card for finished torrents
                     Rectangle {
-                        visible: drawer.selectedFinished && Engine.driveMounted
+                        visible: drawer.filmsEnabled && drawer.selectedFinished && Engine.driveMounted
                         Layout.fillWidth: true
                         implicitHeight: moveCardCol.implicitHeight + 16
                         color: Qt.alpha(Theme.accent, 0.08)

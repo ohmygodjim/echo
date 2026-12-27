@@ -102,7 +102,9 @@ bool Keeper::names(const QJsonArray &torrents, bool filling) {
     for (const Names::Request &asked : std::as_const(state.requests)) {
         QString name, code = "busy";
         // The id is when it was clicked: one long waited for is not carried out.
-        if (now * 1000 - asked.id < 120000 && !filling && store.read().journal.hash.isEmpty())
+        if (m_options.filmsOff)
+            code = "failed";
+        else if (now * 1000 - asked.id < 120000 && !filling && store.read().journal.hash.isEmpty())
             code = request(torrents, asked, &name);
         store.update([&](Names::State &s) {
             s.requests.removeIf([&](const Names::Request &r) { return r.id == asked.id; });
@@ -130,7 +132,7 @@ bool Keeper::names(const QJsonArray &torrents, bool filling) {
 
     tidyNames(torrents);
     state = store.read();
-    if (!state.enabled)
+    if (!state.enabled || m_options.filmsOff)
         return false;
     bool looked = false;
     for (const QJsonValue &value : torrents) {

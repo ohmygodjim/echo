@@ -3,7 +3,6 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import EchoTorrent
-import "ColorUtil.js" as ColorUtil
 
 // The quiet button beside an AccentButton: flat, or outlined when it would
 // otherwise read as a label.
@@ -28,6 +27,9 @@ Button {
     implicitHeight: Math.max(32, label.implicitHeight + 10)
     implicitWidth: control.iconName.length > 0 ? Math.max(30, Theme.textSize + 16)
                                                : label.implicitWidth + leftPadding + rightPadding
+
+    Keys.onReturnPressed: if (control.enabled) control.clicked()
+    Keys.onEnterPressed: if (control.enabled) control.clicked()
 
     background: Rectangle {
         radius: Theme.radius

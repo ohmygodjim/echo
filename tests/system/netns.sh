@@ -11,7 +11,6 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 T="${ECHO_TEST_DIR:-$HOME/.cache/echo-engine-test}"
 NS="${ECHO_TEST_NS:-echo-test}"
 UNIT="${ECHO_TEST_UNIT:-echo-torrent-engine-test}"
-PEER_ADDR=198.51.100.3 # who is at the far end of tunnel_with_peer
 . "$REPO/tests/system/guard.sh"
 refuse_real "$UNIT" "$T" "/run/$UNIT/rpc.sock" || exit 1
 HOST_INDEX="$(ip -o link show surfshark0 | cut -d: -f1)"
@@ -39,8 +38,6 @@ ns() { sudo ip netns exec "$NS" "$@"; }
 as_user() { sudo ip netns exec "$NS" setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups env "$@"; }
 
 make_namespace() {
-  # The lock's watcher unit makes this folder, and the engine's unit binds it.
-  sudo install -d -m 0755 /run/echo-torrent-lock
   sudo ip netns add "$NS"
   sudo ip -n "$NS" link set lo up
   sudo ip -n "$NS" link add leak0 index 900 type dummy
@@ -68,10 +65,6 @@ tunnel_with_peer() {
   sudo ip -n "$NS" link set surfshark0 up
   sudo ip -n "$SEED_NS" addr add 10.14.0.3/16 dev seed0
   sudo ip -n "$SEED_NS" link set seed0 up
-  # The far end as the engine sees it: a public address, since it is let to talk
-  # to nothing private.
-  sudo ip -n "$SEED_NS" addr add "$PEER_ADDR/32" dev seed0
-  sudo ip -n "$NS" route add "$PEER_ADDR/32" dev surfshark0 src 10.14.0.2
 }
 
 # routes leak|tunnel: which interface the default routes prefer.

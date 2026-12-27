@@ -50,8 +50,8 @@ ApplicationWindow {
     readonly property int rBar: Math.min(2, Theme.radius)
     property bool searchExpanded: false
     readonly property bool searchOpen: searchExpanded || searchField.text.length > 0
-    // The search field takes the tabs' room in all but a wide window.
-    readonly property bool showInlineTabs: win.width - (win.searchOpen ? 200 : 0) >= 620 && Theme.textSize <= 14
+    // The search field and a wide VPN pill take the tabs' room in all but a wide window.
+    readonly property bool showInlineTabs: win.width - (win.searchOpen ? 200 : 0) - vpnPill.implicitWidth >= 640 && Theme.textSize <= 14
     // Header, banners, rows and footer all start and end on this margin.
     readonly property int gutter: win.width < 560 ? 16 : 24
     // A narrow tile, or large text: the VPN badge and footer say less.
@@ -98,8 +98,53 @@ ApplicationWindow {
     readonly property bool engineCutOff: Engine.vpnBlocked && Vpn.connected && !Vpn.exposed
     // The drive that just came back, while it is worth saying.
     property string returnedDrive: ""
+    // P0-ready bridge: swap `null` to `Setup` when the Setup singleton lands.
+    property var setupModel: Setup
+    readonly property bool needsSetup: Boolean(win.setupModel && win.setupModel["needsSetup"] === true)
+    readonly property bool filmsEnabled: (win.setupModel && win.setupModel["filmsEnabled"] !== undefined)
+                                         ? Boolean(win.setupModel["filmsEnabled"]) : true
+    readonly property bool vpnProtected: vpnBanner.lockState === "on" && !Vpn.exposed
+    readonly property bool engineRunning: Engine.state !== Engine.Stopped && Engine.state !== Engine.Error
+    readonly property string vpnDisplayName: ColorUtil.vpnProviderDisplayName(Vpn.providerName, Vpn.detected, Vpn.interfaceName)
     readonly property bool vpnDown: !Vpn.connected && !Vpn.connecting && Engine.state !== Engine.Stopped
     readonly property bool driveMissing: !Engine.driveMounted && Engine.state !== Engine.Stopped
+    readonly property string diskFullMessage: qsTr("Drive is full — free space, then resume")
+    property string diskFullHash: ""
+    readonly property bool diskFull: diskFullHash.length > 0
+
+    function refreshDiskFullHash() {
+        const n = Torrents.count
+        for (let i = 0; i < n; ++i) {
+            const row = Torrents.at(i)
+            if (row && row.errorText === win.diskFullMessage) {
+                win.diskFullHash = row.hash || ""
+                return
+            }
+        }
+        win.diskFullHash = ""
+    }
+
+    function updateDiskFullRange(topRow, bottomRow) {
+        if (topRow < 0 || bottomRow < topRow) {
+            win.refreshDiskFullHash()
+            return
+        }
+        const n = Torrents.count
+        const end = Math.min(bottomRow, n - 1)
+        let currentStillInRange = false
+        for (let i = topRow; i <= end; ++i) {
+            const row = Torrents.at(i)
+            if (!row) continue
+            if (row.errorText === win.diskFullMessage) {
+                win.diskFullHash = row.hash || ""
+                return
+            }
+            if (win.diskFullHash.length > 0 && row.hash === win.diskFullHash)
+                currentStillInRange = true
+        }
+        if (currentStillInRange)
+            win.refreshDiskFullHash()
+    }
     // Nothing that needs the engine can work: those actions are off.
     readonly property bool engineDown: Engine.state === Engine.Stopped || Engine.state === Engine.Error
     readonly property bool selectedPending: Boolean(win.selectedTorrent && win.selectedTorrent.pending)
@@ -205,23 +250,10 @@ ApplicationWindow {
         onCountChanged: Qt.callLater(win.dropHiddenSelection)
     }
 
-    Instantiator {
-        model: Torrents
-        delegate: QtObject {
-            id: watched
-            required property var model
-            readonly property bool preparing: watched.model.state === "preparing"
-            property bool counted: false
-            function count() {
-                if (watched.preparing !== watched.counted) {
-                    watched.counted = watched.preparing
-                    win.preparingCount += watched.counted ? 1 : -1
-                }
-            }
-            onPreparingChanged: watched.count()
-            Component.onCompleted: watched.count()
-            Component.onDestruction: if (watched.counted) win.preparingCount--
-        }
+    Binding {
+        target: win
+        property: "preparingCount"
+        value: Torrents.preparingCount
     }
 
     Binding {
@@ -232,8 +264,12 @@ ApplicationWindow {
 
     Connections {
         target: Torrents
-        function onDataChanged() {
-            win.revision++
+        function onDataChanged(topLeft, bottomRight) {
+            if (win.selectedHash.length === 0)
+                return
+            const selRow = Torrents.rowOf(win.selectedHash)
+            if (selRow >= topLeft.row && selRow <= bottomRight.row)
+                win.revision++
         }
         function onRowsRemoved() {
             if (win.selectedHash.length > 0 && Torrents.get(win.selectedHash).hash === undefined) {
@@ -297,7 +333,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Ctrl+M"
-        enabled: !win.textInputFocused && win.selectedFinished && win.selectedHash.length > 0 && !win.driveMissing
+        enabled: !win.textInputFocused && win.filmsEnabled && win.selectedFinished && win.selectedHash.length > 0 && !win.driveMissing
         onActivated: {
             var t = win.selectedTorrent
             moveDialog.torrentHash = win.selectedHash
@@ -348,6 +384,11 @@ ApplicationWindow {
 
     // Whatever runs on (a move, a removal) finishes before the app exits.
     Shortcut { sequence: "Ctrl+Q"; onActivated: win.close() }
+    Shortcut {
+        sequences: [StandardKey.Preferences, "Ctrl+,"]
+        enabled: !Setup.needsSetup && !settingsPopup.visible
+        onActivated: settingsPopup.open()
+    }
     Shortcut {
         sequences: ["?", "Shift+?"]
         enabled: !win.textInputFocused
@@ -420,7 +461,8 @@ ApplicationWindow {
         Binding on exit { when: Theme.reducedMotion; value: null }
         parent: win.contentItem
         padding: 14
-        width: Math.min(360, win.width - 32)
+        width: Math.min(380, win.width - 32)
+        height: Math.min(settingsFlick.implicitHeight + 28, Math.max(180, win.height - 80))
         x: Math.max(12, Math.min(parent.width - width - 12,
                                  (win.width - Math.min(win.width, win.contentMaxWidth)) / 2 + win.gutter))
         y: Math.max(12, parent.height - height - 44)
@@ -432,11 +474,186 @@ ApplicationWindow {
             border.width: 1
             radius: Math.min(8, Theme.radius)
         }
-        contentItem: EchoSwitch {
-            objectName: "autoRename"
-            text: qsTr("Rename finished movies automatically")
-            checked: Movies.autoRename
-            onToggled: Movies.autoRename = checked
+        Connections {
+            target: Setup
+            ignoreUnknownSignals: true
+            function onDownloadDirChosen(path) {
+                if (!win.needsSetup)
+                    Setup.setDownloadDir(path)
+            }
+            function onFilmsDirChosen(path) {
+                if (!win.needsSetup)
+                    Setup.setFilmsDir(path)
+            }
+        }
+        contentItem: Flickable {
+            id: settingsFlick
+            clip: true
+            contentWidth: width
+            contentHeight: settingsCol.implicitHeight
+            implicitHeight: settingsCol.implicitHeight
+            boundsBehavior: Flickable.StopAtBounds
+
+            ColumnLayout {
+                id: settingsCol
+                width: settingsFlick.width
+                spacing: 12
+
+                // Folders & Films section
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Label {
+                        textFormat: Text.PlainText
+                        color: Theme.foreground
+                        font.pixelSize: Theme.textSize
+                        font.weight: Font.DemiBold
+                        text: qsTr("Folders & Films")
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 1
+                            Label {
+                                textFormat: Text.PlainText
+                                color: win.mutedColor
+                                font.pixelSize: Math.max(10, Theme.textSize - 2)
+                                text: qsTr("Download folder")
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                elide: Text.ElideMiddle
+                                font.family: win.appFontFamily
+                                font.pixelSize: Math.max(10, Theme.textSize - 1)
+                                color: Theme.foreground
+                                text: Setup.downloadDir
+                            }
+                        }
+
+                        EchoButton {
+                            bordered: true
+                            text: qsTr("Choose…")
+                            fontPixelSize: Math.max(10, Theme.textSize - 2)
+                            onClicked: Setup.browseDownloadDir()
+                        }
+                    }
+
+                    EchoSwitch {
+                        objectName: "organiseFilms"
+                        Layout.fillWidth: true
+                        text: qsTr("Organise finished films")
+                        checked: Setup.filmsEnabled
+                        onToggled: Setup.setFilmsEnabled(checked)
+                    }
+
+                    RowLayout {
+                        visible: Setup.filmsEnabled
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 1
+                            Label {
+                                textFormat: Text.PlainText
+                                color: win.mutedColor
+                                font.pixelSize: Math.max(10, Theme.textSize - 2)
+                                text: qsTr("Films folder")
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                elide: Text.ElideMiddle
+                                font.family: win.appFontFamily
+                                font.pixelSize: Math.max(10, Theme.textSize - 1)
+                                color: Theme.foreground
+                                text: Setup.filmsDir
+                            }
+                        }
+
+                        EchoButton {
+                            bordered: true
+                            text: qsTr("Choose…")
+                            fontPixelSize: Math.max(10, Theme.textSize - 2)
+                            onClicked: Setup.browseFilmsDir()
+                        }
+                    }
+
+                    EchoSwitch {
+                        objectName: "autoRename"
+                        visible: win.filmsEnabled
+                        Layout.fillWidth: true
+                        text: qsTr("Rename finished movies automatically")
+                        checked: Movies.autoRename
+                        onToggled: Movies.autoRename = checked
+                    }
+
+                    RowLayout {
+                        visible: Setup.foldersPendingApply
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Label {
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            font.pixelSize: Math.max(10, Theme.textSize - 2)
+                            color: win.warningColor
+                            text: qsTr("Allow the engine to use these folders.")
+                        }
+
+                        EchoButton {
+                            bordered: true
+                            tint: win.warningColor
+                            text: qsTr("Allow folders")
+                            fontPixelSize: Math.max(10, Theme.textSize - 2)
+                            onClicked: Setup.applyFolders()
+                        }
+                    }
+
+                    RowLayout {
+                        visible: Setup.engineRestartNeeded
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Label {
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            font.pixelSize: Math.max(10, Theme.textSize - 2)
+                            color: win.mutedColor
+                            text: qsTr("Restart the engine to use the updated folders.")
+                        }
+
+                        EchoButton {
+                            bordered: true
+                            text: qsTr("Restart engine")
+                            fontPixelSize: Math.max(10, Theme.textSize - 2)
+                            onClicked: Engine.startEngine()
+                        }
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 1
+                    color: win.borderColor
+                }
+
+                VpnSettingsSection {
+                    engineRunning: win.engineRunning
+                    Layout.fillWidth: true
+                    vpn: Vpn
+                    setupComplete: !win.needsSetup
+                    appFontFamily: win.appFontFamily
+                }
+            }
         }
     }
 
@@ -488,6 +705,7 @@ ApplicationWindow {
                     AccentButton {
                         id: addBtn
                         objectName: "add"
+                        enabled: !win.needsSetup
                         text: qsTr("+ Add")
                         fontPixelSize: Math.max(11, Theme.textSize - 1)
                         hPadding: 12
@@ -499,7 +717,7 @@ ApplicationWindow {
 
                         EchoIconButton {
                             objectName: "pauseAll"
-                            enabled: !win.engineDown && !win.driveMissing
+                            enabled: !win.needsSetup && !win.engineDown && !win.driveMissing
                             iconName: "pause"
                             tip: qsTr("Pause All")
                             onClicked: Engine.pauseAll()
@@ -507,7 +725,7 @@ ApplicationWindow {
 
                         EchoIconButton {
                             objectName: "resumeAll"
-                            enabled: !win.engineDown && !win.driveMissing
+                            enabled: !win.needsSetup && !win.engineDown && !win.driveMissing
                             iconName: "play"
                             tip: qsTr("Resume All")
                             onClicked: Engine.resumeAll()
@@ -545,7 +763,10 @@ ApplicationWindow {
                             ]
                             delegate: AbstractButton {
                                 id: fTab
+                                Accessible.role: Accessible.PageTab
                                 Accessible.name: fTab.modelData.label
+                                Accessible.checkable: true
+                                Accessible.checked: fTab.active
                                 required property var modelData
                                 readonly property bool active: shown.filter === fTab.modelData.value
                                 implicitWidth: fLabel.implicitWidth + 12
@@ -666,24 +887,44 @@ ApplicationWindow {
                         // Material sets these itself, over padding.
                         leftPadding: 0
                         rightPadding: 0
+                        readonly property string effLockState: vpnBanner.lockState
+                        readonly property bool pillProtected: vpnPill.effLockState === "on" && !Vpn.exposed
+                        readonly property bool pillWarn: !Vpn.exposed && vpnPill.effLockState === "noTraffic"
+                        readonly property bool pillCalm: !Vpn.exposed && (vpnPill.effLockState === "applying"
+                                                                         || vpnPill.effLockState === "unverified"
+                                                                         || (Setup.needsSetup && vpnPill.effLockState === "none"))
+                        readonly property bool pillError: Vpn.exposed
+                                                          || vpnPill.effLockState === "mismatch"
+                                                          || vpnPill.effLockState === "failed"
+                                                          || vpnPill.effLockState === "down"
+                                                          || (!Setup.needsSetup && vpnPill.effLockState === "none")
                         EchoToolTip {
-                            visible: vpnPill.hovered && Vpn.statusText.length > 0
-                            text: Vpn.statusText
+                            visible: vpnPill.hovered
+                            text: {
+                                let parts = []
+                                if (win.vpnDisplayName.length > 0)
+                                    parts.push(win.vpnDisplayName)
+                                if (Vpn.interfaceName.length > 0)
+                                    parts.push(Vpn.interfaceName)
+                                if (Vpn.statusText.length > 0)
+                                    parts.push(Vpn.statusText)
+                                return parts.join(" · ")
+                            }
                         }
                         onClicked: {
-                            if (!Vpn.connected && !Vpn.connecting)
+                            if (vpnPill.effLockState === "down" && Vpn.canConnect && !Vpn.connecting)
                                 Vpn.connectVpn()
                         }
                         background: Rectangle {
                             radius: win.rChip
-                            color: Vpn.connected
+                            color: vpnPill.pillProtected || vpnPill.pillCalm
                                    ? Qt.alpha(Theme.foreground, 0.06)
-                                   : (Vpn.connecting
+                                   : (vpnPill.pillWarn
                                       ? Qt.alpha(win.warningColor, 0.16)
                                       : Qt.alpha(win.errorColor, 0.16))
-                            border.color: Vpn.connected
+                            border.color: vpnPill.pillProtected || vpnPill.pillCalm
                                           ? win.borderColor
-                                          : (Vpn.connecting ? win.warningColor : win.errorColor)
+                                          : (vpnPill.pillWarn ? win.warningColor : win.errorColor)
                             border.width: 1
 
                             FocusRing { visible: vpnPill.visualFocus }
@@ -695,23 +936,54 @@ ApplicationWindow {
                                 spacing: vpnPill.dotOnly ? 0 : 6
                                 Label {
                                     anchors.verticalCenter: parent.verticalCenter
-                                    text: win.vpnUnverified ? "◌" : Vpn.connected ? "●" : (Vpn.connecting ? "◌" : "▲")
+                                    text: vpnPill.pillProtected ? "●"
+                                          : vpnPill.pillCalm ? "◌" : "▲"
                                     font.pixelSize: Math.max(9, Theme.textSize - 3)
-                                    color: win.vpnUnverified ? win.warningColor
-                                           : Vpn.connected ? win.successColor : (Vpn.connecting ? win.warningOnWashColor : win.errorOnWashColor)
+                                    color: vpnPill.pillProtected ? win.successColor
+                                           : vpnPill.pillCalm ? ColorUtil.mutedOn(Theme.foreground, ColorUtil.mix(Theme.background, Theme.foreground, 0.12), 4.6)
+                                           : (vpnPill.pillWarn ? win.warningOnWashColor : win.errorOnWashColor)
                                 }
                                 Label {
                                     anchors.verticalCenter: parent.verticalCenter
                                     visible: !vpnPill.dotOnly
-                                    text: Vpn.connected
-                                          ? (Vpn.location.length > 0 ? Vpn.location : qsTr("VPN On"))
-                                          : (Vpn.connecting ? qsTr("Connecting…") : qsTr("VPN Off"))
+                                    text: {
+                                        if (Vpn.exposed)
+                                            return qsTr("VPN Exposed")
+                                        if (vpnPill.effLockState === "on") {
+                                            if (Vpn.location.length > 0)
+                                                return Vpn.location
+                                            if (win.vpnDisplayName.length > 0)
+                                                return win.vpnDisplayName
+                                            return qsTr("VPN On")
+                                        }
+                                        if (vpnPill.effLockState === "unverified")
+                                            return qsTr("Checking VPN…")
+                                        if (vpnPill.effLockState === "noTraffic") {
+                                            return win.vpnDisplayName.length > 0
+                                                   ? qsTr("%1 · No Traffic").arg(win.vpnDisplayName)
+                                                   : qsTr("VPN · No Traffic")
+                                        }
+                                        if (vpnPill.effLockState === "mismatch")
+                                            return qsTr("VPN Lock Mismatch")
+                                        if (vpnPill.effLockState === "failed")
+                                            return qsTr("VPN Lock Failed")
+                                        if (vpnPill.effLockState === "applying")
+                                            return qsTr("Applying lock…")
+                                        if (vpnPill.effLockState === "down") {
+                                            return win.vpnDisplayName.length > 0
+                                                   ? qsTr("%1 Off").arg(win.vpnDisplayName)
+                                                   : qsTr("VPN Off")
+                                        }
+                                        return qsTr("No VPN Set")
+                                    }
                                     textFormat: Text.PlainText
                                     font.pixelSize: Math.max(10, Theme.textSize - 2)
-                                    font.weight: Vpn.connected ? Font.Normal : Font.DemiBold
-                                    color: Vpn.connected ? Theme.foreground : (Vpn.connecting ? win.warningOnWashColor : win.errorOnWashColor)
+                                    font.weight: vpnPill.pillProtected ? Font.Normal : Font.DemiBold
+                                    color: vpnPill.pillProtected ? Theme.foreground
+                                           : vpnPill.pillCalm ? ColorUtil.mutedOn(Theme.foreground, ColorUtil.mix(Theme.background, Theme.foreground, 0.12), 4.6)
+                                           : (vpnPill.pillWarn ? win.warningOnWashColor : win.errorOnWashColor)
                                     elide: Text.ElideRight
-                                    width: vpnPill.dotOnly ? 0 : Math.min(110, implicitWidth)
+                                    width: vpnPill.dotOnly ? 0 : Math.min(140, implicitWidth)
                                 }
                             }
                         }
@@ -832,67 +1104,17 @@ ApplicationWindow {
                 }
             }
 
-            Rectangle {
+            VpnBanner {
+                engineRunning: win.engineRunning
+                id: vpnBanner
                 z: 2
-                visible: win.vpnDown
-                Layout.fillWidth: true
-                implicitHeight: vpnBannerRow.implicitHeight + 14
-                color: Qt.alpha(win.errorColor, 0.14)
-
-                RowLayout {
-                    id: vpnBannerRow
-                    anchors.top: parent.top
-                    anchors.bottom: parent.bottom
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    width: Math.max(0, Math.min(parent.width, win.contentMaxWidth) - 2 * win.gutter)
-                    spacing: 10
-
-                    Label {
-                        Layout.fillWidth: true
-                        text: Vpn.statusText.length > 0 ? Vpn.statusText : qsTr("The VPN is off, so nothing is being sent or received")
-                        textFormat: Text.PlainText
-                        color: win.errorOnWashColor
-                        font.pixelSize: Math.max(10, Theme.textSize - 1)
-                        wrapMode: Text.Wrap
-                    }
-
-                    Button {
-                        id: connectBtn
-                        Accessible.name: qsTr("Connect Surfshark")
-                        topInset: 0
-                        bottomInset: 0
-                        implicitHeight: Math.max(32, Theme.textSize + 18)
-                        leftPadding: 12
-                        rightPadding: 12
-                        Material.roundedScale: Theme.radius
-                        onClicked: Vpn.connectVpn()
-                        background: Rectangle {
-                            radius: Theme.radius
-                            color: win.errorColor
-
-                            FocusRing {
-                                anchors.margins: -3
-                                visible: connectBtn.visualFocus
-                            }
-                        }
-                        contentItem: Label {
-                            text: qsTr("Connect Surfshark")
-                            color: win.errorTextColor
-                            font.pixelSize: Math.max(10, Theme.textSize - 1)
-                            font.weight: Font.DemiBold
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                    }
-                }
-
-                Rectangle {
-                    height: 1
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.bottom: parent.bottom
-                    color: Qt.alpha(win.errorColor, 0.35)
-                }
+                visible: !win.needsSetup && Engine.state !== Engine.Stopped && vpnBanner.mode !== "none"
+                vpn: Vpn
+                engineVpnBlocked: Engine.vpnBlocked
+                maxWidth: win.contentMaxWidth
+                gutter: win.gutter
+                appFontFamily: win.appFontFamily
+                onRestartEngineRequested: Engine.startEngine()
             }
 
             Rectangle {
@@ -954,6 +1176,71 @@ ApplicationWindow {
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
                     color: win.borderColor
+                }
+            }
+
+            Rectangle {
+                z: 2
+                objectName: "diskFullBanner"
+                visible: win.diskFull && !win.driveMissing
+                Layout.fillWidth: true
+                implicitHeight: diskFullRow.implicitHeight + 14
+                color: Qt.alpha(win.warningWash, 0.16)
+
+                Connections {
+                    target: Torrents
+                    function onDataChanged(topLeft, bottomRight) {
+                        win.updateDiskFullRange(topLeft.row, bottomRight.row)
+                    }
+                    function onCountChanged() { win.refreshDiskFullHash() }
+                    function onModelReset() { win.refreshDiskFullHash() }
+                }
+
+                RowLayout {
+                    id: diskFullRow
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.max(0, Math.min(parent.width, win.contentMaxWidth) - 2 * win.gutter)
+                    spacing: 12
+
+                    Label {
+                        Layout.fillWidth: true
+                        verticalAlignment: Text.AlignVCenter
+                        text: Engine.driveName.length > 0
+                              ? qsTr("%1 is full, so downloading paused. Free space or pick another folder").arg(Engine.driveName)
+                              : qsTr("Your download drive is full, so downloading paused. Free space or pick another folder")
+                        textFormat: Text.PlainText
+                        color: win.warningOnWashColor
+                        font.pixelSize: Math.max(10, Theme.textSize - 1)
+                        wrapMode: Text.Wrap
+                    }
+
+                    EchoButton {
+                        objectName: "diskFullOpenFolder"
+                        text: qsTr("Open Folder")
+                        onClicked: Torrents.openFolder(win.diskFullHash)
+                    }
+
+                    EchoButton {
+                        objectName: "diskFullResume"
+                        text: qsTr("Resume")
+                        onClicked: Engine.resumeAll()
+                    }
+
+                    EchoButton {
+                        objectName: "diskFullSettings"
+                        text: qsTr("Settings")
+                        onClicked: settingsPopup.open()
+                    }
+                }
+
+                Rectangle {
+                    height: 1
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    color: Qt.alpha(win.warningWash, 0.45)
                 }
             }
 
@@ -1022,7 +1309,9 @@ ApplicationWindow {
             Rectangle {
                 objectName: "downBanner"
                 z: 2
-                visible: (win.engineDown && Torrents.count > 0) || win.engineCutOff
+                visible: !vpnBanner.visible
+                         && ((win.engineDown && Torrents.count > 0) || win.engineCutOff)
+                         && !(Engine.state === Engine.Error && Vpn.lockState === "failed")
                 Layout.fillWidth: true
                 implicitHeight: errBannerRow.implicitHeight + 14
                 color: Engine.state === Engine.Error || win.engineCutOff ? Qt.alpha(win.errorColor, 0.14) : Qt.alpha(Theme.foreground, 0.08)
@@ -1143,12 +1432,51 @@ ApplicationWindow {
                             }
                         }
 
+                        // First-run setup card (scrollable so it fits at 580px / 380px heights)
+                        Flickable {
+                            id: firstRunScroll
+                            visible: win.needsSetup
+                            anchors.fill: parent
+                            onVisibleChanged: {
+                                if (visible)
+                                    Qt.callLater(function() { firstRunCard.forceActiveFocus() })
+                            }
+                            clip: true
+                            contentWidth: width
+                            contentHeight: Math.max(height, firstRunCard.implicitHeight + 32)
+                            boundsBehavior: Flickable.StopAtBounds
+                            ScrollBar.vertical: ScrollBar {
+                                id: firstRunVBar
+                                policy: ScrollBar.AsNeeded
+                                visible: firstRunScroll.contentHeight > firstRunScroll.height + 1
+                                implicitWidth: 6
+                                padding: 1
+                                background: Item {}
+                                contentItem: Rectangle {
+                                    implicitWidth: 4
+                                    radius: 2
+                                    color: firstRunVBar.pressed
+                                           ? Qt.alpha(Theme.foreground, 0.45)
+                                           : (firstRunVBar.hovered ? Qt.alpha(Theme.foreground, 0.32) : Qt.alpha(Theme.foreground, 0.22))
+                                }
+                            }
+
+                            FirstRunCard {
+                                id: firstRunCard
+                                anchors.centerIn: parent
+                                width: Math.min(540, firstRunScroll.width - 40)
+                                setup: win.setupModel
+                                vpn: Vpn
+                                appFontFamily: win.appFontFamily
+                            }
+                        }
+
                         // Nothing to show while drive space is prepared: say
                         // so, rather than go blank or claim there is nothing.
                         ColumnLayout {
                             id: preparingEmpty
                             objectName: "preparingEmpty"
-                            visible: Engine.state === Engine.Preparing && shown.count === 0
+                            visible: !win.needsSetup && Engine.state === Engine.Preparing && shown.count === 0
                             anchors.centerIn: parent
                             width: Math.min(340, parent.width - 40)
                             spacing: 12
@@ -1218,7 +1546,7 @@ ApplicationWindow {
 
                         // Ready but no torrents
                         ColumnLayout {
-                            visible: Torrents.count === 0 && (Engine.state === Engine.Ready || Engine.state === Engine.Starting)
+                            visible: !win.needsSetup && Torrents.count === 0 && (Engine.state === Engine.Ready || Engine.state === Engine.Starting)
                             anchors.centerIn: parent
                             width: Math.min(340, parent.width - 40)
                             spacing: 12
@@ -1253,7 +1581,7 @@ ApplicationWindow {
 
                         // Filter matched nothing
                         ColumnLayout {
-                            visible: Torrents.count > 0 && shown.count === 0 && Engine.state !== Engine.Preparing
+                            visible: !win.needsSetup && Torrents.count > 0 && shown.count === 0 && Engine.state !== Engine.Preparing
                             anchors.centerIn: parent
                             width: Math.min(320, parent.width - 40)
                             spacing: 10
@@ -1284,7 +1612,7 @@ ApplicationWindow {
                             topMargin: 8
                             bottomMargin: 8
                             spacing: 4
-                            visible: shown.count > 0
+                            visible: !win.needsSetup && shown.count > 0
                             clip: true
                             model: shown
 
@@ -1307,6 +1635,7 @@ ApplicationWindow {
                                 appFontFamily: win.appFontFamily
                                 heldBack: win.vpnDown || Engine.vpnBlocked
                                 cutOff: win.engineCutOff
+                                filmsEnabled: win.filmsEnabled
                                 selectionColor: win.selectionColor
                                 hoverColor: win.hoverColor
                                 borderColor: win.borderColor
@@ -1353,6 +1682,7 @@ ApplicationWindow {
                         selectedHash: win.selectedHash
                         selectedFinished: win.selectedMovable
                         selectedPending: win.selectedPending
+                        filmsEnabled: win.filmsEnabled
                         rightToLeft: win.rightToLeft
                         surfaceColor: win.surfaceColor
                         borderColor: win.borderColor
@@ -1384,6 +1714,7 @@ ApplicationWindow {
                     selectedHash: win.selectedHash
                     selectedFinished: win.selectedMovable
                         selectedPending: win.selectedPending
+                    filmsEnabled: win.filmsEnabled
                     rightToLeft: win.rightToLeft
                     surfaceColor: Theme.background
                     borderColor: win.borderColor
@@ -1430,7 +1761,10 @@ ApplicationWindow {
                     Button {
                         id: slowBtn
                         objectName: "slow"
+                        Accessible.role: Accessible.Button
                         Accessible.name: Engine.altSpeed ? qsTr("Slow speed limits are on") : qsTr("Turn on slow speed limits")
+                        Accessible.checkable: true
+                        Accessible.checked: Engine.altSpeed
                         readonly property color slowBgColor: Engine.altSpeed
                             ? ColorUtil.mix(Theme.background, Theme.accent, 0.18)
                             : ColorUtil.mix(Theme.background, Theme.foreground, Theme.light ? 0.05 : 0.06)
@@ -1558,11 +1892,11 @@ ApplicationWindow {
                         clip: true // never over the speeds
                         opacity: width < Theme.textSize * 5 ? 0 : 1 // "4…" says nothing
                         // With the engine down the free space isn't known.
-                        readonly property bool known: Engine.driveName !== ""
-                                                      && (!Engine.driveMounted || Engine.freeBytes > 0 || !win.engineDown)
+                        readonly property bool known: (!Engine.driveMounted && Engine.driveName !== "")
+                                                      || (Engine.driveMounted && (Engine.freeBytes > 0 || !win.engineDown))
                         text: !known ? ""
                               : !Engine.driveMounted ? qsTr("%1 isn't connected").arg(Engine.driveName)
-                              : win.compact ? qsTr("%1 free").arg(Format.formatBytes(Engine.freeBytes))
+                              : (win.compact || !Engine.driveRemovable || Engine.driveName.length === 0) ? qsTr("%1 free").arg(Format.formatBytes(Engine.freeBytes))
                               : qsTr("%1: %2 free").arg(Engine.driveName).arg(Format.formatBytes(Engine.freeBytes))
                         textFormat: Text.PlainText
                         font.pixelSize: Math.max(10, Theme.textSize - 2)

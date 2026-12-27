@@ -236,10 +236,10 @@ private slots:
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());
-        QCOMPARE(theme.accent(), QColor("#FFD60A"));
-        QCOMPARE(theme.accentForeground(), QColor("black"));
+        QCOMPARE(theme.accent(), QColor("#8a9afa"));
+        QCOMPARE(theme.accentForeground(), QColor("#0d1018"));
         QVERIFY(!theme.light());
-        QCOMPARE(theme.radius(), 0);
+        QCOMPARE(theme.radius(), 6);
         QCOMPARE(theme.textSize(), 12);
     }
 
@@ -365,11 +365,11 @@ private slots:
     void translatorSeesAFirstPick() {
         // Before the first pick there is no ~/.config/omarchy to watch.
         QTemporaryDir dir;
-        QVERIFY(write(dir.path() + "/da.json", R"({"Save": "Gem"})"));
+        QVERIFY(write(dir.path() + "/pt.json", R"({"Save": "Guardar"})"));
         Translator translator(dir.path() + "/omarchy/language", dir.path());
         QVERIFY(QDir(dir.path()).mkpath("omarchy"));
-        QVERIFY(write(dir.path() + "/omarchy/language", "da\n"));
-        QTRY_COMPARE(translator.translate("Main", "Save"), QString("Gem"));
+        QVERIFY(write(dir.path() + "/omarchy/language", "pt\n"));
+        QTRY_COMPARE(translator.translate("Main", "Save"), QString("Guardar"));
     }
 
     void translatorPicksPluralForms() {
@@ -468,7 +468,9 @@ private slots:
                 : scenario == "pending" ? 1
                 : scenario == "many" ? 300
                 : scenario == "filling" ? 3
-                : scenario == "empty" || scenario == "engine-stopped" || scenario == "error" ? 0 : 8;
+                : scenario == "empty" || scenario == "engine-stopped" || scenario == "error"
+                    || scenario.startsWith("first-run-") || scenario.startsWith("only-") ? 0
+                : 8;
             QTest::newRow(qPrintable(scenario)) << rows;
         }
     }
@@ -743,12 +745,8 @@ private slots:
         QVERIFY(!off.find("downBanner")->isVisible());
         Window back("vpn-back");
         QVERIFY(back.window);
-        QVERIFY(back.find("downBanner")->isVisible());
-        auto *restart = back.find("restartEngine");
-        QVERIFY(restart && restart->isVisible());
-        QVERIFY(!back.find("startEngine")->isVisible());
-        back.click(restart);
-        QTRY_VERIFY(!back.find("downBanner")->isVisible());
+        QVERIFY(back.find("vpnBanner")->isVisible());
+        QVERIFY(!back.find("downBanner")->isVisible());
         QVERIFY2(off.warnings.isEmpty() && back.warnings.isEmpty(),
                  qPrintable((off.warnings + back.warnings).join('\n')));
     }
@@ -868,6 +866,28 @@ private slots:
         bridge->setProperty("backend", QVariant::fromValue<QObject *>(nullptr));
     }
 
+    // A packaged copy offers no Update button of its own: the views are told,
+    // through the bridge, and say where updates come from.
+    void aPackagedCopySaysWhereUpdatesComeFrom() {
+        for (const bool packaged : {false, true}) {
+            Window w("normal");
+            QVERIFY(w.window);
+            QObject *bridge = w.object("updatesBridge");
+            QVERIFY(bridge);
+            Update::Options options;
+            if (packaged)
+                options.packageUpdate = "paru -Syu echo-torrent";
+            Updates updates(options, "available");
+            bridge->setProperty("backend", QVariant::fromValue<QObject *>(&updates));
+            QCOMPARE(bridge->property("packaged").toBool(), packaged);
+            auto *popover = w.object("updatesPopover");
+            QVERIFY(popover);
+            QCOMPARE(popover->property("isPackaged").toBool(), packaged);
+            QCOMPARE(w.warnings, QStringList());
+            bridge->setProperty("backend", QVariant::fromValue<QObject *>(nullptr));
+        }
+    }
+
     void preparingShowsHowFar() {
         Window w("preparing");
         QVERIFY(w.window);
@@ -918,6 +938,79 @@ private slots:
         QTest::keyClick(w.window, Qt::Key_X);
         emit w.fake.backend->movieSuggestionChanged(hash);
         QCOMPARE(field->property("text").toString(), QString("The Paper Lighthouse (2019)x"));
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    static QStringList collectTexts(QQuickItem *root) {
+        QStringList out;
+        if (!root || !root->isVisible())
+            return out;
+        const QVariant text = root->property("text");
+        if (text.isValid() && !text.toString().isEmpty())
+            out << text.toString();
+        for (QQuickItem *child : root->childItems())
+            out << collectTexts(child);
+        return out;
+    }
+
+    void firstRunScenarios() {
+        const QStringList scenarios = {"first-run-one", "first-run-many", "first-run-none",
+                                       "only-tailscale", "only-meshnet"};
+        for (const QString &scenario : scenarios) {
+            Window w(scenario);
+            QVERIFY2(w.window, qPrintable(scenario));
+            QVERIFY2(w.window->property("needsSetup").toBool(), qPrintable(scenario));
+            auto *addBtn = w.find("add");
+            QVERIFY2(addBtn && !addBtn->isEnabled(), qPrintable(scenario));
+            auto *pauseAll = w.find("pauseAll");
+            QVERIFY2(pauseAll && !pauseAll->isEnabled(), qPrintable(scenario));
+            auto *resumeAll = w.find("resumeAll");
+            QVERIFY2(resumeAll && !resumeAll->isEnabled(), qPrintable(scenario));
+            auto *settings = w.object("settings");
+            QVERIFY2(settings, qPrintable(scenario));
+            QVERIFY(QMetaObject::invokeMethod(settings, "open"));
+            QTRY_VERIFY(settings->property("opened").toBool());
+            // Before setup completes, VpnSettingsSection must not offer "Apply VPN lock"
+            const QString allText = collectTexts(w.window->contentItem()).join('\n');
+            QVERIFY2(!allText.contains("Apply VPN lock"), qPrintable(scenario));
+            QVERIFY2(w.warnings.isEmpty(), qPrintable(scenario + ": " + w.warnings.join('\n')));
+        }
+    }
+
+    void vpnLockStateScenarios() {
+        const QStringList scenarios = {"vpn-nord", "vpn-unmanaged", "vpn-pending", "vpn-notraffic",
+                                       "vpn-mismatch", "vpn-failed", "vpn-unfiltered", "vpn-applying"};
+        for (const QString &scenario : scenarios) {
+            Window w(scenario);
+            QVERIFY2(w.window, qPrintable(scenario));
+            const QString lockState = w.fake->vpn.lockState();
+            const bool isOn = (lockState == "on" && !w.fake->vpn.exposed());
+            auto *banner = w.find("vpnBanner");
+            QVERIFY2(banner, qPrintable(scenario));
+            if (isOn) {
+                QVERIFY2(scenario == "vpn-nord" || scenario == "vpn-pending", qPrintable(scenario + " lockState=" + lockState));
+            } else {
+                QVERIFY2(banner->isVisible(), qPrintable(scenario + " banner hidden, lockState=" + lockState));
+                if (scenario == "vpn-unmanaged") {
+                    auto *connectBtn = banner->findChild<QQuickItem *>("connectVpn");
+                    QVERIFY2(!connectBtn || !connectBtn->isVisible(), qPrintable(scenario));
+                }
+                const QString bannerText = collectTexts(banner).join(' ').trimmed();
+                QVERIFY2(!bannerText.isEmpty(), qPrintable(scenario + " empty banner text"));
+            }
+            QVERIFY2(w.warnings.isEmpty(), qPrintable(scenario + ": " + w.warnings.join('\n')));
+        }
+    }
+
+    void ssdMinimalHidesDriveAndFilms() {
+        Window w("ssd-minimal");
+        QVERIFY(w.window);
+        auto *eject = w.find("releaseDrive");
+        QVERIFY(!eject || !eject->isVisible());
+        const QString allText = collectTexts(w.window->contentItem()).join('\n');
+        QVERIFY(allText.contains("412 GB free"));
+        QVERIFY(!allText.contains("Library:"));
+        QVERIFY(!allText.contains("Move to Movies"));
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }
 

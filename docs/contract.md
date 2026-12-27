@@ -5,7 +5,7 @@ headers are the exact version: `src/backend.h`, `src/types.h` and the header of
 each singleton. Change them and this file together.
 
 ```
-qml/  ->  Engine Torrents Details Vpn Movies  <- Session ->  Backend
+qml/  ->  Engine Torrents Details Vpn Movies Setup  <- Session ->  Backend
                                                              |- FakeBackend (ECHO_APP_FAKE)
                                                              `- RpcBackend  (echo-torrent-engine)
 ```
@@ -114,7 +114,76 @@ when the engine answers.
 
 ### Vpn
 `connected`, `connecting`, `location`, `locked`, `exposed`, `statusText`,
-`connectVpn()`.
+`connectVpn()`, and:
+
+| Member | Notes |
+|---|---|
+| `lockState` | `none down applying on noTraffic mismatch failed`. **Only `on` means protected**: nothing else may say "VPN On", "Protected" or be green |
+| `applying`, `applyMessage` | a change of lock is under way |
+| `configured` | a VPN is locked into the engine's unit |
+| `providerName`, `interfaceName` | what the root side holds; `providerName` is empty for a generic tunnel |
+| `selectedInterface`, `pendingApply` | what was picked and not yet applied. Not a protection indicator |
+| `canConnect`, `connectError` | whether `connectVpn()` can do anything for this VPN, and why it last failed |
+| `detected`, `scanning`, `detect()` | tunnels found: `interface provider kind connected carriesPublicRoute usable unusableReason canConnect location approved onDemand` |
+| `selectInterface(iface)`, `validateInterface(iface)` | the check is advisory, instant and runs nothing |
+| `applyLock()`, signal `applyFinished(ok, message)` | from a click only |
+
+`lockState` is decided in one place (`src/lockstate.h`), from evidence in which
+nothing unknown counts in favour. `none`: nothing locked. `down`: locked, and
+the tunnel is absent, carries no public route, or the engine is not yet proven
+to be on it (stopped included). `mismatch`: the lock holds another interface
+than the one with that name now. `noTraffic`: it matches and nothing comes
+back. `failed`: the helper or the engine's start failed. `on`: the locked index
+is the current one, the engine runs with every socket on it, the route test and
+the last probe passed.
+`exposed` is separate, wins, and is never `on`.
+
+**What `on` rests on**, each asked for again as it goes, and none taken from
+the app's own memory:
+
+| Proof | From |
+|---|---|
+| the locked index is the interface's index now | the record, and the kernel |
+| the nftables table is loaded for it | `table` in the record |
+| the engine's unit is held to that interface alone | `systemctl show`, `RestrictNetworkInterfaces` |
+| the running engine is the start the root side verified | the unit's `InvocationID` and the record's `invocation`; its `MainPID` |
+| the watcher runs | `ActiveState` of `echo-torrent-watch.service` |
+| every socket of the engine is on the tunnel | `/proc` |
+| public addresses are routed into it | a route lookup (`src/vpndetect.h`) |
+| something comes back through it | the probe's report, under 75 s old |
+
+The record counts only if root alone can write it and its folder. The probe
+(`src/tunnelprobe.h`) is a small process `echo-torrent confine` leaves in the
+engine's unit, so it is under the same restrictions; it asks the engine's own
+name servers for the root zone's name servers over the locked interface, every
+30 s, and writes `probe.json` in the unit's runtime directory.
+
+### Detection
+`detected` lists tunnels by kernel kind (`wireguard`, `ovpn`, L3 `tun`),
+whatever their names, and approved ones that are away. One is `usable` when
+four public IPv4 addresses are all routed into it, asked of the kernel as the
+user, so that policy rules count. Changes arrive over netlink (links,
+addresses, routes, rules). Before anything is locked, `selectedInterface` is the
+only usable tunnel, if there is exactly one and it isn't a mesh of the user's
+own machines. Provider names are for show: NordVPN, Mullvad, Proton VPN, PIA,
+Surfshark, Tailscale, wg-quick, NetworkManager, else empty.
+
+### Setup
+`needsSetup applying applyMessage lastError downloadDir downloadDirOnRemovable
+downloadDirNeedsPrealloc filmsEnabled filmsDir foldersPendingApply
+engineRestartNeeded`; `setDownloadDir(path)`, `setFilmsEnabled(on)`,
+`setFilmsDir(path)`, `browseDownloadDir()`, `browseFilmsDir()`,
+`runSetup(interface, provider, downloadDir, filmsEnabled, filmsDir)`,
+`applyFolders()`; signals `setupFinished` and `foldersFinished` (each
+`(ok, message)`),
+`downloadDirChosen(path)`, `filmsDirChosen(path)` (report only: the window then
+calls the setter). While `needsSetup`, nothing is written until `runSetup`
+succeeds, and its arguments are what counts. An install with valid settings and
+an approved lock doesn't need setup and keeps its settings. Films are on only
+where the settings say so.
+
+`applyLock()` on the locked VPN restarts the engine when the tunnel was made
+anew, and asks for a new approval when something else holds its name.
 
 The running engine is judged by the internet sockets it really has, as one of
 three:
@@ -141,9 +210,13 @@ the tunnel by the kernel (RPC is a Unix socket). `Engine.vpnBlocked` says when t
 it reaching nobody.
 
 `connectVpn()` is called **only from an explicit click**, never on start, a
-state change or a retry. The real backend runs `vpnConnectCommand` from
-`echo-torrent.json` (a full path and its arguments, no shell); unset, it says
-so and runs nothing. `vpnStateFile` there only names the location shown.
+state change or a retry. The real backend runs one program with its arguments,
+no shell and no input, killed after 90 s: `vpnConnectCommand` from
+`echo-torrent.json` if set, else `nmcli connection up uuid …` for a
+NetworkManager profile, else `nordvpn connect` or `mullvad connect`. Nothing
+else is guessed, and `canConnect` is whether there is such a command. A failure
+is told in plain words, without repeating a provider's output. `vpnStateFile`
+only names the location shown.
 
 ### Movies
 - `suggest(hash, folderName = "")` returns `{folderName, targetPath, exists,
@@ -197,7 +270,8 @@ Nothing is copied, deleted or written over.
 ### Theme
 `accent`, `accentForeground`, `background`, `foreground`, `colors` (every key of
 `colors.toml`), `light`, `radius` (Hyprland's rounding), `textSize` (`[font]
-base-size` of `shell.toml`), `animations` (Hyprland's `animations:enabled`,
+base-size` of `shell.toml`), `omarchyTheme` (the colours are an Omarchy
+theme's), `animations` (Hyprland's `animations:enabled`,
 which `omarchy toggle animations` turns off), `reducedMotion` (animations off,
 or the desktop asks for less motion: nothing should move). All live. The font
 is `monospace`, which is Omarchy's.
@@ -208,7 +282,8 @@ Implement `Backend` in `src/` (start from `rpcbackend.{h,cpp}`).
 
 - Never block. Answer through signals.
 - `setVisible(false)` asks for slower polling.
-- `start()` leads to `engineChanged`, `vpnChanged`, `torrentsChanged` and then
+- `start()` leads to `engineChanged`, `vpnChanged`, `setupChanged`,
+  `torrentsChanged` and then
   `ready()`, once, even when the engine is stopped or unreachable. The command
   line waits for `ready()` (10 s) and prints or acts on what it has by then.
 - Every action ends in exactly one `actionFinished`. `moveMovie` also ends in
@@ -230,6 +305,7 @@ echo-torrent [open] [MAGNET|FILE.torrent ...]
 echo-torrent status [--json]          (always JSON)
 echo-torrent pause HASH | resume HASH | pause-all | resume-all
 echo-torrent eject                        pause what is on the drive and unmount it
+echo-torrent self-test                    from the engine's unit: is it really shut in?
 echo-torrent engine-check                 may the engine be started?
 echo-torrent prepare                      the helper: fills files, watches drives
 echo-torrent --help | --version
@@ -258,7 +334,8 @@ minute after there is nothing to do.
 ```json
 {"engine": "ready", "engineText": "Ready",
  "vpn": {"connected": true, "locked": true, "exposed": false, "blocked": false, "location": "Amsterdam",
-         "statusText": "…"},
+         "statusText": "…", "lockState": "on", "configured": true, "provider": "Surfshark",
+         "interface": "surfshark0", "pendingApply": false},
  "driveMounted": true, "driveName": "Library", "driveRemovable": true, "ejecting": false, "down": 0, "up": 0, "active": 0,
  "torrents": [{"hash": "…", "name": "…", "state": "seeding", "progress": 1,
                "down": 0, "up": 0, "eta": -1, "pending": false, "preparedBytes": 0, "prepareTotal": 0,
@@ -267,6 +344,121 @@ minute after there is nothing to do.
 
 `engine` is `stopped starting ready preparing error`; `active` counts what the
 Active filter shows.
+
+`blocked` is true whenever the engine runs and `lockState` isn't `on`. `status`
+never waits on a traffic probe.
+
+## The root side
+
+The app asks `/usr/lib/echo-torrent/echo-lock` through `pkexec`
+(`src/rootside.h`). The helper treats every value as hostile and checks it
+again; the user is `PKEXEC_UID`, never an argument; no value reaches a shell.
+
+```
+echo-lock setup --interface=IF --downloads=DIR [--films=DIR]
+echo-lock approve --interface=IF
+echo-lock folders --downloads=DIR [--films=DIR]
+```
+
+Switching between approved VPNs is `echo-torrent-use@<user>:<id>.service`
+(no password; polkit lets a user start their own only). `IF` is
+`[A-Za-z0-9_=+.-]{1,15}`, not `.`, `..` or starting with `-`. `DIR` is absolute
+and clean, with no control characters and no hidden component.
+
+Each user has their own engine (`echo-torrent-engine@<user>`), approvals
+(`/etc/echo-torrent/<user>/`), record and table (`echo_torrent_<uid>`), and
+socket. Nothing one user can ask for names another.
+
+`/run/echo-torrent/<user>/tunnel.json`, world-readable, written by root:
+
+```json
+{"schema": 1, "name": "nordlynx", "kind": "wireguard", "identity": "key",
+ "ifindex": 7, "v4": "10.5.0.2", "dns": ["103.86.96.100"], "state": "locked",
+ "table": true, "invocation": "…32 hex digits…", "reason": ""}
+```
+
+`kind` is `wireguard`, `ovpn` or `tun`, `state` is `locked` or `failed`.
+`identity` is `key`, `nm` or `unchecked` (below). `invocation` is the engine
+start the check was made for. `table` says whether the engine's nftables table
+is loaded, which only root can see: `on` needs it `true`. While the tunnel is
+away `ifindex` is 0 and `v4` empty. A record whose `ifindex` isn't the
+interface's current one is stale and never gives `on`. `reason`, when present,
+is why the engine was stopped or refused, to be shown as plain text.
+
+### What it protects against
+
+Accidents, VPN clients and unprivileged programs: a VPN that drops, returns,
+moves or is replaced, a firewall that is flushed or added to, a program that
+makes an interface under the VPN's name (as a user can through
+NetworkManager). **Not against root or a program with `CAP_NET_ADMIN`**: it
+can make an interface with any number and name, change the table or delete it,
+and no lock on the same machine can stand against that.
+
+### What an approval is held to
+
+The interface's name and kind, and:
+
+- **WireGuard**: its own public key. Nobody can give an interface that key
+  without the private one. The name, a NetworkManager profile, a firewall mark
+  or a running provider daemon prove nothing, so none of them is taken instead:
+  a provider that changes its key (some do at each connection) needs one new
+  approval, with the password.
+- **OpenVPN and other tun made by NetworkManager**: the profile's UUID.
+- **Other tun**: no identity to check (`unchecked`, said at approval). Only a
+  privileged program can make such an interface, outside NetworkManager.
+
+What remains possible: a local user allowed to edit a NetworkManager profile
+that was approved can change where it leads. A privileged VPN client decides by
+itself where its unchecked tunnel leads.
+
+### Folders
+
+In the user's home (not hidden, never the home itself) or in a folder on a
+drive under `/media`, `/mnt`, `/run/media/<user>` or `/srv` (never the whole
+drive), with no link on the way and nothing on the way that others can change.
+An approval is the file system (its UUID; type and source for one without, as a
+network share) and the place on it, not the device: a drive plugged in again
+works, another one at the same path does not. `echo-lock verify` compares them
+at each start and `echo-torrent confine` holds the engine's own view to what
+was compared.
+
+### The lock's life
+
+Two layers hold: the unit's `RestrictNetworkInterfaces` (kernel, per cgroup;
+the shipped unit names an interface nothing can have) and the user's nftables
+table, pinned to the tunnel's index and the engine's cgroup.
+
+| State | Who changes it | If whoever is changing it is killed there |
+|---|---|---|
+| Nothing approved: the unit can't start | `setup` | Nothing was written before the password. Part written: put back on a failure; after a kill, the unit still names only what is approved or nothing |
+| A change (approve, switch, folders): engine stopped, files replaced one at a time, reload, start | the helper, one change at a time (`flock`) | Engine stays stopped or starts through every check below. Each file is replaced whole; a drop-in only ever adds to the shipped restriction |
+| Starting: self-test, `verify` (its own unit, restarted never joined), `confirm`, settings check | systemd | No engine. `confirm` wants a record with this start's `invocation`, written last by `verify`, and a table naming this cgroup |
+| Running on the tunnel | watcher | Watcher gone: every engine stops with it (`BindsTo=`); its next start brings back those that ran |
+| Server moved (same tunnel): table loaded anew in one step, engine stays | watcher | Table and pin differ: next round stops and restarts the engine |
+| Tunnel off, down or not the way out: engine up, table drops all of it | watcher (shuts first, records second) | Old table holds: its index is the only way out, and it is gone or approved |
+| Tunnel back, made anew, or changed address: stop, write, reload, start | watcher | Stopped or checked again; the watcher's restart starts what ran |
+| Something else under the name: shut in, `failed`, only the password approves it | watcher, `verify` | Every start checks again and loads a table that drops all |
+| Table changed or flushed: record says so, table shut, engine stopped and started again | watcher | As above |
+| The watcher couldn't check: engine stopped, marked to come back, `reason` set | watcher | Tried again each half minute |
+| Engine stopped or crashed: its open connections closed; table kept | systemd (`drop`) | Table drops what was left to send |
+
+Under no state does the engine run on a table made for another start: `verify`
+compares the start's number and cgroup before and after its work.
+
+The engine's unit starts through `echo-torrent confine`, which starts the
+traffic probe. Root steps in the unit (`+`) still see its empty `/run`, so
+systemd's two sockets are bound in read-only, and the user's record folder
+(root's, which the engine can't write).
+
+## Updates and packaged copies
+
+`Updates.packaged` is true in a copy built with `ECHO_TORRENT_PACKAGE_UPDATE`
+(the package manager's command). Such a copy installs no update:
+`install("echo")` and `install("engine")` go to `Ready` with the command in
+`progressText`. Its `system` item has `latest` `""` (system files old),
+`"folders"`, or `"restart"` (the engine has run since before an upgrade);
+"Finish update" handles all three, the last without a password.
+`update --check --json` adds `packaged` and `howToUpdate`.
 
 ## Single instance
 
@@ -292,6 +484,16 @@ calls `open(targets, activationToken)` on `/echotorrent/App` and exits.
 | `pending` | engine stopped, one torrent waiting for it |
 | `renamed` | `normal` with the film renamed, to be undone |
 | `rename-offer` | `normal` with a name offered for the film |
+| `first-run-one` / `-many` / `-none` | nothing set up; one VPN, four (one unusable, one of kind `ovpn`), none |
+| `only-meshnet`, `only-tailscale` | nothing set up, and the one tunnel can't be used |
+| `vpn-nord` | locked to NordVPN |
+| `vpn-unmanaged` | a generic `wg0` that is off and Echo can't connect |
+| `vpn-pending` | locked to Surfshark, NordVPN picked; `applyLock()` switches |
+| `vpn-applying`, `vpn-mismatch`, `vpn-notraffic`, `vpn-failed` | that `lockState` |
+| `vpn-unfiltered` | `failed`: the engine runs without its nftables table |
+| `vpn-cancelled` | like `vpn-pending`; every password step is cancelled |
+| `folders-pending` | folders wait to be allowed |
+| `ssd-minimal` | an internal disk, films off |
 
 The fake keeps its state per process and touches no file, daemon or network.
 
@@ -299,7 +501,7 @@ The fake keeps its state per process and touches no file, daemon or network.
 
 | What | Where |
 |---|---|
-| Echo's settings, optional | `~/.config/echo-torrent/echo-torrent.json`: `downloadDir`, `moviesDir`, `mount`, `vpnConnectCommand`, `vpnStateFile` |
+| Echo's settings, optional | `~/.config/echo-torrent/echo-torrent.json`: `downloadDir`, `moviesDir`, `mount`, `filmsEnabled`, `vpnConnectCommand`, `vpnStateFile` |
 | The daemon's `-g` directory | `~/.config/echo-torrent/engine/` (never `~/.config/transmission`) |
 | RPC | the Unix socket named by that `settings.json`: `/run/echo-torrent-engine/rpc.sock` |
 | Engine | `echo-torrent-engine.service`, a system unit (`share/system/`, installed by `bin/install-system`) |
@@ -329,8 +531,8 @@ The fake keeps its state per process and touches no file, daemon or network.
   the file is still the one it opened. Free space is checked first.
 - **What the engine reaches.** The unit shuts it into the folders
   `bin/install-system` checked ([how-it-works.md](how-it-works.md)). Echo refuses to start the engine, add or
-  move when `downloadDir` or `moviesDir` is outside them, and says to run
-  `echo-torrent update --finish`. The updater offers it too: a `system` item whose
+  move when `downloadDir` or `moviesDir` is outside them, and offers the
+  in-app "Allow folders" action. The updater offers it too: a `system` item whose
   `latest` is `folders`, shown as "Allow folders" (empty: the system files are
   old, "Finish update"). The engine's answers are not trusted either: Echo and the helper
   write, move and trash only inside the download folder or drive, the film

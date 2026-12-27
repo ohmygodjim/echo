@@ -8,6 +8,7 @@
 #include "details.h"
 #include "engine.h"
 #include "movies.h"
+#include "setup.h"
 #include "torrents.h"
 #include "vpn.h"
 
@@ -35,6 +36,7 @@ public:
     Details details;
     Vpn vpn;
     Movies movies;
+    Setup setup;
 
 private:
     void add(const QString &target);

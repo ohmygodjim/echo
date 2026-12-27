@@ -1,7 +1,13 @@
 #include "backend.h"
 
 #include "fakebackend.h"
+#include "rootside.h"
 #include "rpcbackend.h"
+
+QString Backend::validateInterface(const QString &interface) const {
+    // By the name alone; the real backend also looks at what holds it.
+    return RootSide::interfaceProblem(interface, QString());
+}
 
 std::unique_ptr<Backend> createBackend(QString *error, bool commandLine) {
     const QString scenario = qEnvironmentVariable("ECHO_APP_FAKE");

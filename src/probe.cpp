@@ -11,6 +11,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 namespace {
@@ -205,6 +206,49 @@ Sockets sockets(qint64 pid, int peerPort, const QString &bindV4, const QString &
     if (result.read && served && !onLoopback)
         result.tie = Tie::Tied;
     return result;
+}
+
+namespace {
+
+// A disk or partition under /sys/dev/block, and whatever it is built on.
+bool fixedBlock(const QString &device, int depth) {
+    if (device.isEmpty() || depth > 4 || device.contains("/usb"))
+        return false;
+    const QStringList under = QDir(device + "/slaves").entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QString &one : under)
+        if (!fixedBlock(QFileInfo(device + "/slaves/" + one).canonicalFilePath(), depth + 1))
+            return false;
+    // Built on others (LUKS, RAID): they decide. A partition's disk has the flag.
+    if (!under.isEmpty())
+        return true;
+    const QString disk = QFile::exists(device + "/partition") ? QFileInfo(device).path() : device;
+    return slurp(disk + "/removable").trimmed() == "0";
+}
+
+} // namespace
+
+bool fixedDisk(const QString &mountPoint, const QString &mountTable, const QString &sysDevices) {
+    QByteArray numbers, type, source;
+    for (const QByteArray &line : slurp(mountTable).split('\n')) {
+        const QList<QByteArray> fields = line.split(' ');
+        const qsizetype dash = fields.indexOf("-");
+        // The last mount on a point is the one in sight.
+        if (dash > 4 && fields.size() > dash + 2 && QFile::decodeName(fields[4]) == mountPoint) {
+            numbers = fields[2];
+            type = fields[dash + 1];
+            source = fields[dash + 2];
+        }
+    }
+    static const QList<QByteArray> network{"nfs", "nfs4", "cifs", "smb3", "fuse.sshfs"};
+    if (network.contains(type))
+        return true;
+    // btrfs and the like give a number of their own: the device's is asked.
+    struct stat info {};
+    if (numbers.startsWith("0:") && source.startsWith("/dev/")
+        && ::stat(source.constData(), &info) == 0 && S_ISBLK(info.st_mode))
+        numbers = QByteArray::number(major(info.st_rdev)) + ':' + QByteArray::number(minor(info.st_rdev));
+    return !numbers.isEmpty()
+        && fixedBlock(QFileInfo(sysDevices + "/" + QString::fromLatin1(numbers)).canonicalFilePath(), 0);
 }
 
 QStringList mountPoints() {

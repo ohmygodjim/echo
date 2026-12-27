@@ -28,6 +28,11 @@ again.
 
 ## For whoever packages it
 
+The Arch package is in [`packaging/arch/`](../packaging/arch/README.md). The
+build switches it uses: `ECHO_TORRENT_PACKAGE_UPDATE` (no self-update),
+`ECHO_TORRENT_ENGINE_SOURCE` (build the unpacked release, no network) and
+`BUILD_TESTING=OFF`.
+
 - Runtime: `curl`, `openssl`, `libevent` (2.1.13 or newer), `gcc-libs`,
   `glibc`. No Transmission package.
 - Building the engine, also when the app updates it: `cmake`, `gcc`, `git`,

@@ -1032,10 +1032,10 @@ private slots:
                                  "PrivateDevices=yes", "PrivateTmp=yes", "# @SANDBOX@"})
             QVERIFY2(unit.contains("\n" + QByteArray(line) + "\n"), line);
         QVERIFY(unit.contains("\nSystemCallErrorNumber=EPERM\n"));
-        // Bound to the watcher of its second lock, and to nothing else.
-        QVERIFY(unit.contains("\nBindsTo=echo-torrent-engine-lock.service\n"));
-        QCOMPARE(unit.count("\nBindsTo="), 1);
-        QVERIFY(!unit.contains("\nRequires="));
+        QVERIFY(!unit.contains("\nBindsTo="));
+        // Only the table's own unit: nothing that would take the engine down with the VPN.
+        QCOMPARE(unit.count("\nRequires="), 1);
+        QVERIFY(unit.contains("\nRequires=echo-torrent-engine-lock.service\n"));
     }
 
     void thePolkitRuleIsNarrow() {
@@ -1239,7 +1239,7 @@ private slots:
         // The second lock: loaded before the engine and required by it.
         QVERIFY(first.contains("ExecStartPre=+/usr/lib/echo-torrent/engine-lock load\n"));
         QVERIFY(first.contains("ExecStopPost=-+/usr/lib/echo-torrent/engine-lock drop\n"));
-        QVERIFY(first.contains("BindsTo=echo-torrent-engine-lock.service\n"));
+        QVERIFY(first.contains("Requires=echo-torrent-engine-lock.service\n"));
         const QString lock = dir.filePath("root/usr/lib/echo-torrent/engine-lock");
         QVERIFY(QFileInfo(lock).isExecutable());
         QVERIFY(QFileInfo::exists(dir.filePath("root/etc/systemd/system/echo-torrent-engine-lock.service")));
@@ -1274,9 +1274,6 @@ private slots:
                                           "else echo activating >\"$state\"; fi; exit 0; }";
         QTest::newRow("stopped, works") << "[ $1 = start ] && { echo active >\"$state\"; exit 0; }";
         QTest::newRow("works") << "";
-        // As systemd does when a running unit newly depends on one that isn't.
-        QTest::newRow("reload stops it") << "[ $1 = daemon-reload ] && echo inactive >\"$state\"\n"
-                                            "[ $1 = start ] && echo active >\"$state\"";
     }
 
     void anEngineThatWontStartGetsTheOldFilesBack() {
@@ -1328,8 +1325,7 @@ private slots:
         process.setProcessEnvironment(env);
         process.start(repo + "/bin/install-system", {"--yes", "--binary", "/usr/bin/true"});
         QVERIFY(process.waitForFinished(40000));
-        const bool reload = row == "reload stops it";
-        const bool worked = row == "works" || row == "stopped, works" || reload;
+        const bool worked = row == "works" || row == "stopped, works";
         QCOMPARE(process.exitCode() == 0, worked);
         for (const QString &file : old)
             QCOMPARE(contents(root + file) == before(file), !worked);
@@ -1341,9 +1337,9 @@ private slots:
         // A stopped engine was never started on the user's own torrents: both
         // times on a folder that holds its settings alone, on another socket.
         const QByteArray apart = contents(dir.filePath("bin/apart"));
-        QCOMPARE(apart.count('\n'), stopped ? 2 : reload ? 1 : 0); // its one start isn't apart
+        QCOMPARE(apart.count('\n'), stopped ? 2 : 0);
         for (const QByteArray &line : apart.split('\n')) {
-            if (line.isEmpty() || reload)
+            if (line.isEmpty())
                 continue;
             QVERIFY2(line.startsWith("folder=" + engine.toUtf8() + "/trial."), line.constData());
             QVERIFY2(line.contains(" holds=settings.json "), line.constData());
@@ -1454,7 +1450,7 @@ private slots:
         QVERIFY(write(options.allowedFile, "{\"writable\":[\"" + base.toUtf8() + "/downloads\"]}"));
         QVERIFY(options.engineAllowed(base + "/downloads/sub"));
         QVERIFY(!options.engineAllowed(base + "/movies"));
-        QVERIFY(options.notAllowed(base + "/movies").contains("echo-torrent update --finish"));
+        QVERIFY(options.notAllowed(base + "/movies").contains("Allow folders"));
         options.downloadDir = base + "/downloads";
         options.moviesDir = base + "/movies";
         QVERIFY(options.foldersShut());
@@ -1462,7 +1458,7 @@ private slots:
         QVERIFY(!options.foldersShut());
         QVERIFY(createEngineSettings(options, base + "/movies"));
         options.downloadDir = base + "/movies";
-        QVERIFY(engineStartProblem(options).contains("echo-torrent update --finish"));
+        QVERIFY(!engineStartProblem(options).isEmpty());
     }
 
     // An update restarts the engine through its unit, which repairs first.

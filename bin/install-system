@@ -57,7 +57,6 @@ engine_dir="$HOME/.config/echo-torrent/engine"
 staging_dir="$HOME/.config/echo-torrent/staging"
 command -v jq >/dev/null || die "jq is needed to read Echo's folders"
 [[ -n ${DESTDIR:-} ]] || command -v nft >/dev/null || die "nftables is needed for the engine's lock: sudo pacman -S nftables"
-[[ -n ${DESTDIR:-} ]] || command -v wg >/dev/null || die "wireguard-tools is needed for the engine's lock: sudo pacman -S wireguard-tools"
 if [[ -e $config ]]; then
   jq -e 'type == "object" and ([.downloadDir, .moviesDir, .mount]
          | all(. == null or (type == "string" and (test("[[:cntrl:]]") | not))))' "$config" >/dev/null 2>&1 ||
@@ -404,19 +403,10 @@ if ((live)); then
   mkdir -p "$staging_dir"
   [[ $movies != "$HOME"/* ]] || mkdir -p "$movies"
   "${as_root[@]}" systemctl daemon-reload
-  # The watcher of the lock goes on as the script it started with until it is
-  # restarted, and the engine, bound to it, is restarted with it.
-  "${as_root[@]}" systemctl try-restart echo-torrent-engine-lock.service || true
   # A running engine keeps the old restrictions until it is restarted.
   activate=("${as_root[@]}" systemctl try-restart "$unit")
   if ((trial && !running)); then activate=(start_apart); fi
-  # A unit that newly depends on the watcher is stopped by the reload itself,
-  # and try-restart leaves a stopped one as it is: one that ran is started.
-  again() {
-    ((!running)) || [[ $(systemctl show -p ActiveState --value "$unit") != @(inactive|deactivating) ]] ||
-      "${as_root[@]}" systemctl start "$unit"
-  }
-  if ! "${activate[@]}" || ! again || { ((changing)) && ! stays_up; }; then
+  if ! "${activate[@]}" || { ((changing)) && ! stays_up; }; then
     put_back
     die "the engine didn't start with the new system files, so nothing was kept of them"
   fi

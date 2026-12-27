@@ -8,339 +8,91 @@
 # goes on sending what the engine had queued.
 #
 #   engine-lock load          the unit's ExecStartPre=+: lock this unit's cgroup
-#                             to the tunnel as it is now, and remember which
 #   engine-lock drop          its ExecStopPost=+: throw away what is still queued
-#   engine-lock watch UNIT    put the lock back when it is removed or changed, to
-#                             the same tunnel, and follow its peer's address;
-#                             another tunnel under the name gets a fresh start
-#                             of the engine if NetworkManager connected it, and
-#                             otherwise stops the engine
+#   engine-lock watch UNIT    load it again when a firewall flush takes it away
 set -euo pipefail
-shopt -s inherit_errexit # nor may anything fail quietly inside $(...)
 
 tunnel=surfshark0
 address=10.14.0.2 # the tunnel's own, as the engine's settings bind to it
 table=echo_torrent
 tag=ecec:1 # skb priority: stays on a packet until it leaves, whatever reroutes it
-unit_cgroup='^([A-Za-z0-9_.@:\\-]+/)*[A-Za-z0-9_.@:\\-]+[.]service$'
-states=/run/echo-torrent-lock # root's, made by the watcher's unit: what each unit was locked to
 
-# This unit's cgroup, or nothing and a failure. Whatever is done with it must be
-# done to one service alone: an empty one, or the root, would take in every
-# process on the machine (drop would close every socket there is).
 own_cgroup() {
   local group
   group="$(sed -n 's/^0:://p' /proc/self/cgroup)"
   group="${group%/.control}"
-  group="${group#/}"
-  [[ $group =~ $unit_cgroup && /$group/ != */../* && /$group/ != */./* && -d /sys/fs/cgroup/$group ]] ||
-    { echo "engine-lock: not in a service's cgroup: '/$group'" >&2; return 1; }
-  echo "$group"
+  echo "${group#/}"
 }
 
-# A WireGuard tunnel's own encrypted packets carry the socket and priority of the
-# engine's packet inside, and leave by the uplink. They are let by only to the
-# peer's own address and port, under the tunnel's mark, and not from the tunnel's
-# address. That takes wg (wireguard-tools): without it, or with an answer from it
-# that can't be read, the lock is not loaded and the engine does not start.
-exceptions() {
-  local details fwmark peers mark=""
-  details="$(ip -d -o link show dev "$tunnel")"
-  if [[ $details != *" wireguard "* ]]; then
-    [[ -n $details ]] || return 1
-    echo "engine-lock: $tunnel isn't a WireGuard tunnel: nothing of the engine's leaves by another interface" >&2
-    return 0
-  fi
-  command -v wg >/dev/null ||
-    { echo "engine-lock: $tunnel is a WireGuard tunnel, which needs wg: install wireguard-tools" >&2; return 1; }
-  fwmark="$(timeout 2 wg show "$tunnel" fwmark)"
-  peers="$(timeout 2 wg show "$tunnel" endpoints)"
-  if [[ $fwmark =~ ^0x[0-9a-f]+$ ]]; then
-    mark="meta mark $fwmark"
-  elif [[ $fwmark != off ]]; then
-    echo "engine-lock: wg gave no mark for $tunnel: '$fwmark'" >&2
-    return 1
-  fi
-  awk -v mark="$mark" -v own="$address" '
-    NF == 0 || $2 == "(none)" { next } # a tunnel with no peer, or none reached yet
-    {
-      port = $2; sub(/.*:/, "", port)
-      at = $2; sub(/:[0-9]+$/, "", at); gsub(/[][]/, "", at); sub(/%.*/, "", at)
-      if (port !~ /^[0-9]+$/ || port + 0 < 1 || port + 0 > 65535) exit 1
-      if (at ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) family = " ip saddr != " own " ip"
-      else if (at ~ /^[0-9a-fA-F:.]+$/ && at ~ /:/) family = " ip6"
-      else exit 1
-      print mark family " daddr " at " udp dport " port " accept"
-    }' <<<"$peers" || { echo "engine-lock: can't read the peers of $tunnel" >&2; return 1; }
-}
-
-# rules CGROUP [INDEX EXCEPTIONS]. With no tunnel, nothing may leave at all.
-# The engine's packets are held twice, so that neither a rule of someone else's
-# that writes over the priority nor one that reroutes a packet afterwards is
-# enough to let one out: by their cgroup as they are sent (late, after others'
-# chains; there the interface is the one first chosen), and by the tag as they
-# leave (early, before others' chains can touch it). The last two rules are for
-# what carries the tunnel's address but no tag: other programs may send that
-# where they like, but nothing may that no program holds any more, as a
-# connection the engine left behind.
-rules() {
-  local group="$1" index="${2:-}" slashes match line out="" sent="" left=""
-  [[ $group =~ $unit_cgroup ]] ||
+# load CGROUP. The cgroup must exist, and gets a new identity each time the unit
+# starts, so this runs at every start. With no tunnel, nothing may leave at all.
+load() {
+  local group="$1" index="" out="" slashes level match peers=""
+  [[ $group == *.service && $group =~ ^[A-Za-z0-9_.@\\/-]+$ ]] ||
     { echo "engine-lock: not a unit's cgroup: $group" >&2; return 1; }
   slashes="${group//[^\/]/}"
-  match="socket cgroupv2 level $((${#slashes} + 1)) \"$group\""
-  [[ -z $index ]] || out="oif != $index "
-  while IFS= read -r line; do
-    [[ -n $line ]] || continue
-    sent+="    $match $line"$'\n'
-    left+="    meta priority $tag $line"$'\n'
-  done <<<"${3:-}"
-  cat <<NFT
+  level=$((${#slashes} + 1))
+  match="socket cgroupv2 level $level \"$group\""
+  # Asked over netlink, which answers for this network namespace.
+  if index="$(ip -o link show dev "$tunnel" 2>/dev/null)"; then
+    index="${index%%:*}"
+    out="oif != $index "
+    # WireGuard sends a packet, once encrypted, with the socket and priority of
+    # the one inside. It is told apart by the tunnel's mark (below); a tunnel
+    # without one, by its peer's address, where wg is there to tell it.
+    if command -v wg >/dev/null; then
+      peers="$(wg show "$tunnel" endpoints 2>/dev/null | awk '
+        { at = $2; port = at; sub(/.*:/, "", port); sub(/:[0-9]+$/, "", at); gsub(/[][]/, "", at) }
+        port ~ /^[0-9]+$/ { print "    meta priority '"$tag"' " (at ~ /:/ ? "ip6" : "ip") " daddr " at " udp dport " port " accept" }')"
+    fi
+  fi
+  nft -f - <<NFT
 table inet $table
 delete table inet $table
 table inet $table {
   comment "echo-torrent: its engine sends only through $tunnel"
   chain tag {
-    type filter hook output priority 300; policy accept;
-    $match meta priority set $tag
-$sent    $match ${out}drop
+    type filter hook output priority -200; policy accept;
+    $match meta mark 0 meta priority set $tag
+    $match meta mark != 0 meta priority set 0:0
   }
   chain judge {
-    type filter hook postrouting priority -310; policy accept;
-$left    meta priority $tag ${out}drop
-    ip saddr $address oifname != { "$tunnel", "lo" } meta skuid 0-4294967294 accept
+    type filter hook postrouting priority srcnat + 10; policy accept;
+$peers
+    meta priority $tag ${out}drop
     ip saddr $address oifname != { "$tunnel", "lo" } drop
   }
 }
 NFT
 }
 
-# The table as it stands, to compare. nft names the interface of "oif" while
-# there is one with that number and prints the number after, so it is left out:
-# a tunnel that goes away must not read as a changed lock.
-listing() { nft -s list table inet "$table" 2>/dev/null | sed -E 's/(oif != )("[^"]*"|[0-9a-z_.-]+)/\1-/'; }
-
-# load, drop and the watcher's look take turns, so that a start or stop of the
-# engine halfway through changing the lock doesn't read as someone else's doing.
-# The turn is a flock on a file that only root can open: whoever could open it
-# could hold it, and keep the watcher waiting. flock holds it itself (-o), so no
-# command run meanwhile can keep it, and it goes with flock however that ends.
-turn_file() { # state
-  mkdir -p "$1"
-  (
-    umask 077
-    mkdir -p "$1/turn"
-    : >>"$1/turn/mutex"
-  )
-  echo "$1/turn/mutex"
-}
-busy=75 # flock's status when the turn didn't come in time
-
-# load. A start of the unit is the only time a tunnel is taken on. It is marked
-# with a random alias, which no interface made later has, whatever its name and
-# number. The cgroup must exist, and gets a new identity at each start.
-load() {
-  local group state link index=none stamp=none extra="" text
-  group="$(own_cgroup)"
-  state="$states/${group##*/}"
-  rm -f "$state/listed" "$state/restarting" "$state/stopped"
-  # Asked over netlink, which answers for this network namespace.
-  if link="$(ip -o link show dev "$tunnel" 2>/dev/null)"; then
-    index="${link%%:*}"
-    stamp="$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')"
-    [[ $index =~ ^[0-9]+$ && $stamp =~ ^[0-9a-f]{16}$ ]] || { echo "engine-lock: can't name $tunnel" >&2; return 1; }
-    stamp="echo-torrent-$stamp"
-    ip link set dev "$tunnel" alias "$stamp"
-    extra="$(exceptions)"
-  fi
-  text="$(rules "$group" "${index#none}" "$extra")"
-  nft -f - <<<"$text"
-  echo "$text" >"$state/rules"
-  echo "$index $stamp" >"$state/pin"
-  echo "$group" >"$state/group"
-  listing >"$state/listed.new"
-  [[ -s $state/listed.new ]] || return 1
-  mv "$state/listed.new" "$state/listed"
-}
-
 # Closes the sockets the engine leaves behind, with what they still had to send.
 # The table stays: it holds back anything this misses.
 drop() {
-  local group
-  group="$(own_cgroup)" || return 1
-  rm -f "$states/${group##*/}/listed"
-  local where="/sys/fs/cgroup/$group" left=""
-  if ss -K -t -u -a cgroup "$where" >/dev/null && left="$(ss -H -t -u -a cgroup "$where")" && [[ -z $left ]]; then
-    return 0
-  fi
-  echo "engine-lock: couldn't close all the engine left open; the lock still holds it back" >&2
-  return 1
-}
-
-# The tunnel as it is now against the one the unit was locked to: "same",
-# "absent" (nothing leaves, and nothing to do) or "other". Anything that can't be
-# read is "other", a record included. A lock taken with no tunnel lets nothing
-# out whatever comes: a tunnel that has appeared since is "other" too.
-tunnel_is() { # state
-  local index="" stamp="" link
-  read -r index stamp <"$1/pin" || { echo other; return 0; }
-  link="$(ip -o link show dev "$tunnel" 2>/dev/null)" || { echo absent; return 0; }
-  if [[ $index =~ ^[0-9]+$ && $stamp =~ ^echo-torrent-[0-9a-f]{16}$ && ${link%%:*} == "$index" && "$link " == *"alias $stamp "* ]]; then
-    echo same
-  else
-    echo other
-  fi
-}
-
-# Who brought up what now holds the name. NetworkManager's own connection of it
-# is what Echo trusts at any start; a moment of anything else is given time, as
-# a connection being made shows one.
-made_by() {
-  local state _
-  for _ in 1 2 3 4; do
-    state="$(timeout 2 nmcli -g GENERAL.STATE device show "$tunnel" 2>/dev/null)" || state=""
-    case $state in
-      "100 (connected)") echo networkmanager; return 0 ;;
-      [4-9]0" "*) echo connecting; return 0 ;;
-    esac
-    sleep 0.25
-  done
-  echo another
-}
-
-# Shuts everything, says why to Echo, and ends the engine at once: a goodbye to
-# its trackers would be sent while the lock is in doubt.
-stop_engine() { # state unit [reason]
-  local group reason="${3:-vpn-changed}"
-  if [[ $reason == vpn-changed ]]; then
-    echo "engine-lock: $tunnel is not the tunnel the engine started with; stopping it" >&2
-  else
-    echo "engine-lock: the lock couldn't be looked at, something holds its turn; stopping the engine" >&2
-  fi
-  if group="$(systemctl show -p ControlGroup --value "$2")" && [[ -n $group ]]; then
-    { group="$(rules "${group#/}")" && nft -f - <<<"$group"; } || true
-  fi
-  echo "$reason" >"$1/stopped" || true
-  rm -f "$1/listed" || true
-  systemctl --no-block stop "$2" || true
-  systemctl kill -s KILL "$2" 2>/dev/null || true
-}
-
-# The same tunnel may get a new peer address (another server, or roaming): the
-# table is replaced in one step with one that lets that by instead.
-follow_peer() { # state exceptions
-  local extra="$2" index="" _rest group text
-  read -r index _rest <"$1/pin" || return 0
-  [[ $index != none ]] || return 0
-  group="$(<"$1/group")" || return 0
-  text="$(rules "$group" "$index" "$extra")" || return 0
-  [[ $text != "$(<"$1/rules")" ]] || return 0
-  nft -f - <<<"$text" || return 0
-  echo "engine-lock: the address of $tunnel's peer changed; letting the new one by" >&2
-  echo "$text" >"$1/rules"
-  listing >"$1/listed"
+  ss -K -t -u cgroup "/sys/fs/cgroup/$(own_cgroup)" >/dev/null
 }
 
 # A "flush ruleset" (nft, or a firewall's configuration that starts with one)
-# takes the table with it, and so may anyone empty it: it is put back as it was.
-# Another tunnel under the name is looked for each time, table changed or not.
-# What takes time (asking NetworkManager and wg) is done before the turn, so
-# that load and drop never wait for it, and is used in the turn only if what it
-# rested on still holds.
-seen() { # state: the pin, and the number and alias of what holds the name now
-  local link
-  link="$(ip -o link show dev "$tunnel" 2>/dev/null)" || link=""
-  echo "$(cat "$1/pin" 2>/dev/null)|${link%%:*}|$(sed -n 's/.* alias \([^ ]*\).*/\1/p' <<<"$link ")"
+# takes the table with it: it is put back under the running engine.
+ensure() {
+  local group
+  nft list table inet "$table" >/dev/null 2>&1 && return 0
+  group="$(systemctl show -p ControlGroup --value "$1")"
+  [[ -n $group ]] || return 0 # not running: its next start loads it
+  echo "engine-lock: the table was removed; loading it again" >&2
+  load "${group#/}" || systemctl stop "$1"
 }
 
-ensure() { # unit
-  local state="$states/$1" mutex rested found="" extra="" status=0
-  [[ -f $state/listed ]] || return 0 # not running: its next start loads it
-  rested="$(seen "$state")"
-  case $(tunnel_is "$state") in
-    other) found="$(made_by)" ;;
-    same) if extra="$(exceptions 2>/dev/null)"; then found=peers; fi ;;
-  esac
-  mutex="$(turn_file "$state")"
-  # load and drop take far less: a turn that doesn't come means something is
-  # wrong, and the lock is shut rather than left unwatched.
-  flock -E "$busy" -w 5 -o "$mutex" "$0" judge "$1" "$rested" "$found" "$extra" || status=$?
-  ((status != busy)) || { stop_engine "$state" "$1" lock-stuck; return 0; }
-  return "$status"
-}
-
-judge() { # unit seen found exceptions
-  local state="$states/$1" now="" saved=""
-  [[ -f $state/listed ]] || return 0
-  if [[ $(seen "$state") == "$2" ]]; then
-    case $3 in
-      networkmanager)
-        # A new connection: a full stop and a fresh check, as at any start.
-        if [[ ! -e $state/restarting ]]; then
-          echo "engine-lock: $tunnel was connected anew; restarting the engine" >&2
-          : >"$state/restarting"
-          systemctl --no-block try-restart "$1" || rm -f "$state/restarting"
-        fi ;;
-      another)
-        # Locked to none, there is nothing that could get out meanwhile.
-        [[ $(<"$state/pin") == "none none" ]] || { stop_engine "$state" "$1"; return 0; } ;;
-      peers) follow_peer "$state" "$4" ;;
-    esac
-  fi
-  now="$(listing)" || now=""
-  saved="$(<"$state/listed")" || saved=""
-  [[ -z $saved || $now != "$saved" ]] || return 0
-  echo "engine-lock: the lock was removed or changed; putting it back" >&2
-  # The rules name the tunnel by its number, so they are right whatever holds it.
-  if [[ -n $saved && -s $state/rules && -s $state/pin ]] && nft -f "$state/rules" &&
-    now="$(listing)" && [[ $now == "$saved" ]]; then
-    return 0
-  fi
-  stop_engine "$state" "$1"
-}
-
-# Changes to nftables and to the links, as lines; a look every two seconds too,
-# for what says nothing (a peer's new address). Ends if either monitor does.
 watch() {
-  local status _
-  exec 3< <(
-    trap 'kill $(jobs -p) 2>/dev/null' EXIT
-    nft monitor &
-    ip monitor link &
-    wait -n
-  )
-  while :; do
-    ensure "$1"
-    status=0
-    read -r -t 2 -u 3 _ || status=$?
-    ((status == 0 || status > 128)) || return 1
-    # The rest of the same change, but never for long: a busy firewall must not
-    # keep the lock from being looked at.
-    for _ in {1..20}; do read -r -t 0.01 -u 3 _ || break; done
-  done
+  local _
+  exec 3< <(exec nft monitor tables)
+  ensure "$1"
+  while read -r -u 3 _; do ensure "$1"; done
 }
 
 case "${1:-}" in
-  load)
-    group="$(own_cgroup)"
-    mutex="$(turn_file "$states/${group##*/}")"
-    status=0
-    flock -E "$busy" -w 10 -o "$mutex" "$0" load-in-turn || status=$?
-    ((status == 0)) || echo "engine-lock: the lock could not be loaded, so the engine does not start" >&2
-    exit "$status"
-    ;;
-  load-in-turn) load ;;
-  drop)
-    group="$(own_cgroup)"
-    mutex="$(turn_file "$states/${group##*/}")" || mutex=""
-    status=$busy
-    [[ -z $mutex ]] || { status=0; flock -E "$busy" -w 10 -o "$mutex" "$0" drop-in-turn || status=$?; }
-    # Without the turn too: what is queued must go either way.
-    ((status != busy)) || { status=0; "$0" drop-in-turn || status=$?; }
-    exit "$status"
-    ;;
-  drop-in-turn) drop ;;
-  judge) judge "${2:?judge needs a unit}" "$3" "$4" "$5" ;;
+  load) load "$(own_cgroup)" ;;
+  drop) drop ;;
   watch) watch "${2:?watch needs a unit}" ;;
   *) echo "usage: engine-lock load | drop | watch UNIT" >&2; exit 2 ;;
 esac

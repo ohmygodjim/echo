@@ -14,6 +14,7 @@
 #include <QTimer>
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "backend.h"
 #include "drive.h"
@@ -21,14 +22,20 @@
 #include "prepare.h"
 #include "names.h"
 #include "probe.h"
+#include "rootside.h"
 #include "rpcclient.h"
 #include "rpcoptions.h"
 #include "vpnmonitor.h"
+
+class FilePicker;
 
 class RpcBackend : public Backend {
     Q_OBJECT
 
 public:
+    static bool isDiskFullError(const QString &errorString);
+    static QString diskFullRowText();
+    static QString diskFullBannerText(const QString &driveName);
     explicit RpcBackend(const RpcOptions &options, QObject *parent = nullptr);
 
     void start() override;
@@ -55,6 +62,18 @@ public:
     void setFilePriority(const QString &hash, int index, int priority) override;
     void setOption(const QString &hash, const QString &key, const QVariant &value) override;
     void connectVpn() override;
+    void detectVpns() override;
+    void selectInterface(const QString &interface) override;
+    QString validateInterface(const QString &interface) const override;
+    void applyLock() override;
+    void setDownloadDir(const QString &path) override;
+    void setFilmsEnabled(bool on) override;
+    void setFilmsDir(const QString &path) override;
+    void browseDownloadDir() override;
+    void browseFilmsDir() override;
+    void runSetup(const QString &interface, const QString &provider, const QString &downloadDir, bool filmsEnabled,
+                  const QString &filmsDir) override;
+    void applyFolders() override;
     void renameTorrent(const QString &hash, const QString &name) override;
     void undoRename(const QString &hash) override;
     void dismissRename(const QString &hash) override;
@@ -128,12 +147,15 @@ private:
         bool probed = false; // the sockets were read this time
         bool settingsTied = false;
         bool recreated = false; // the tunnel is another interface than at start
+        RootSide::TunnelRecord lock;
+        Lock::Check probe = Lock::Check::Unknown; // traffic through the tunnel
+        std::optional<RootSide::UnitState> unit;  // asked this time
         Prepare::State queue;
         QHash<QString, Prepare::Progress> progress;
         Names::State names;
     };
     // Blocks. The sockets of the process `fresh` are not read again.
-    static Sight see(const RpcOptions &options, int peerPort, qint64 likely, qint64 fresh = 0);
+    static Sight see(const RpcOptions &options, int peerPort, qint64 likely, qint64 fresh = 0, bool askUnit = true);
     void judgeTie(const Sight &sight);
     // Looks again now, since the engine may have been restarted since the last
     // poll, and calls then if something may be started on it.
@@ -144,6 +166,7 @@ private:
         bool mounted = false;
         bool folder = false;
         QStringList movies; // the film library's entries
+        bool fixed = false; // on a disk that can't be taken out
         QString uuid;       // of the download drive's filesystem
         bool fill = false;  // it has no sparse files
     };
@@ -155,6 +178,8 @@ private:
     void pollTorrents();
     void pollFiles(const QStringList &hashes, std::function<void()> then);
     void pollDetails();
+    // Asks about the selected torrent now, not at the next poll.
+    void refreshDetails();
     void pollLock();
     void pollDone();
     void pollFailed(const RpcReply &reply);
@@ -182,10 +207,49 @@ private:
     void awaitStopped(int attempts);
     void readTorrents(const QJsonArray &torrents);
     void readDetails(const QJsonObject &torrent);
+    // The name a film filed as a single file goes by: the folder made for it.
+    // Empty for anything else.
+    QString filedName(const QString &name, const QString &folder, const QStringList &files) const;
+    // What was asked to be removed while it was being sent, once it can be.
+    void retryRemovals();
     void publish();
     void publishEngine();
     void publishTorrents();
     void publishVpn();
+    void publishSetup();
+    Lock::State lockState() const;
+    QString connectTarget(const QString &selected) const;
+    bool lockPresent() const;
+    // Setup and folders (rpcsetup.cpp). What needs a password goes to the root
+    // helper; nothing is written until it has succeeded.
+    void refuseSetup(const QString &why);
+    struct Folders {
+        QString downloads;
+        QString films;
+        bool filmsOn = false;
+    };
+    Folders current() const;
+    Folders wanted() const { return m_pick.value_or(current()); }
+    QString foldersProblem(const Folders &folders) const;
+    // Inside what the engine is already let into: no password needed.
+    bool within(const Folders &folders) const;
+    bool saveFolders(const Folders &folders);
+    void choose(const Folders &folders);
+    void browse(bool films);
+    void runRoot(const QStringList &command, const QString &message,
+                 std::function<void(bool ok, const QString &problem)> done);
+    // The id of an approved VPN with that interface, else empty.
+    QString approvedId(const QString &interface) const;
+    QStringList approvedInterfaces() const;
+    // Said after a change to a VPN that has no identity to check.
+    QString identityNote() const;
+    bool needsSetup() const;
+    std::optional<Folders> m_pick; // chosen in the window, not yet allowed
+    FilePicker *m_picker = nullptr;
+    bool m_pickingFilms = false;
+    bool m_applying = false;
+    QString m_applyMessage;
+    bool m_applyingLock = false; // of those, a change of VPN
     void becomeReady();
     void clearList();
     bool driveUsable() const { return !m_options.configBroken && m_drive.mounted && m_drive.folder; }
@@ -221,7 +285,8 @@ private:
     void add(const Pending &torrent);
     // Keeps it for when the engine is ready, shown in the list meanwhile.
     void hold(const Pending &torrent);
-    void added(const Pending &torrent, bool ok, const QString &message);
+    // engineHash: what the engine calls it, for a link whose own can't be read.
+    void added(const Pending &torrent, bool ok, const QString &message, const QString &engineHash = {});
     qsizetype pendingIndex(const QString &key) const;
     bool listed(const QString &hash) const;
     // True, and said so, for something not yet in the daemon.
@@ -296,6 +361,9 @@ private:
     QList<Pending> m_pending;
     int m_pendingNumber = 0;
     QHash<QString, Arriving> m_arriving;
+    QHash<QString, QString> m_announce; // names of what the helper sent, by hash
+    QHash<QString, bool> m_toRemove;    // by key; the value: trash the files too
+    QHash<QString, QString> m_sentAs;   // a stand-in key's hash in the engine
     std::shared_ptr<void> m_sendClaim; // held while something of ours is sent
     bool m_courier = false;            // the helper's: see deliver()
     std::function<void()> m_delivered;
@@ -323,6 +391,17 @@ private:
     bool m_served = false;      // the peer port is open on the tunnel
     bool m_socketsRead = false;
     bool m_recreated = false;
+    RootSide::TunnelRecord m_lock; // as last read
+    Lock::Check m_probe = Lock::Check::Unknown;
+    RootSide::UnitState m_unit;      // what systemd last said
+    QElapsedTimer m_unitAsked;
+    qint64 m_unitPid = 0;            // the engine it was asked about
+    qint64 m_provenPid = 0; // whose sockets were last seen all on the tunnel
+    QString m_selectedInterface;
+    QString m_connectError;
+    QString m_setupError;
+    QString m_setupSent; // what setupChanged last said, to say it once
+    bool m_applyWaits = false; // applyLock() is waiting for the engine to start
     bool m_driveAway = false;   // gone, or missing since the window opened
     QString m_lostUuid;
     // Closing the window mustn't leave one of those half done.

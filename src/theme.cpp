@@ -1,8 +1,10 @@
 // Theme watching follows Omacut (MIT, David Heinemeier Hansson).
 #include "theme.h"
+#include "builtinpalette.h"
 
 #include <QAccessibilityHints>
 #include <QDir>
+#include <QFont>
 #include <QGuiApplication>
 #include <QFile>
 #include <QFileInfo>
@@ -62,9 +64,10 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, 
 
     // Corners follow Hyprland's effective rounding, which themes and personal
     // overrides can both set, so ask hyprctl rather than reading its config.
-    // Without Hyprland the corners stay sharp, like Omarchy's default.
+    // Without Hyprland the corners default to 6px on built-in themes or 0 on Omarchy.
     const bool hyprland = directory.isEmpty() && !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE");
     m_hyprctl = !hyprctl.isEmpty() ? hyprctl : hyprland ? QStandardPaths::findExecutable("hyprctl") : QString();
+    m_hasHyprland = !m_hyprctl.isEmpty();
     m_hyprlandTimeout.setSingleShot(true);
     m_hyprlandTimeout.setInterval(500);
     connect(&m_hyprlandTimeout, &QTimer::timeout, &m_hyprland, &QProcess::kill);
@@ -113,6 +116,17 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, 
     });
     if (!events.isEmpty())
         m_events.connectToServer(events, QIODevice::ReadOnly);
+    if (qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+        auto *portalWatcher = new PortalThemeWatcher(this);
+        connect(portalWatcher, &PortalThemeWatcher::lightModeChanged, this, [this](bool light) {
+            if (m_omarchyTheme || BuiltinPalette::envLightOverride().has_value())
+                return;
+            if (light == m_light)
+                return;
+            m_light = light;
+            emit changed();
+        });
+    }
     refreshHyprland();
     reload();
 }
@@ -167,6 +181,9 @@ void Theme::readHyprland(const QByteArray &answers) {
 
 bool Theme::reducedMotion() const {
     if (!m_animations)
+        return true;
+    const QByteArray env = qgetenv("QT_REDUCED_MOTION").trimmed().toLower();
+    if (env == "1" || env == "true")
         return true;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
     if (qobject_cast<QGuiApplication *>(QCoreApplication::instance()))
@@ -228,12 +245,20 @@ int Theme::readTextSize(const QString &path) {
 }
 
 QColor Theme::color(const QString &key) const {
-    if (const auto it = m_colors.constFind(key); it != m_colors.constEnd())
-        return *it;
-    return fallbackColors().value(key, fallbackColors().value("foreground"));
+    if (m_omarchyTheme) {
+        if (const auto it = m_colors.constFind(key); it != m_colors.constEnd())
+            return *it;
+        return fallbackColors().value(key, fallbackColors().value("foreground"));
+    }
+    const QVariantMap builtin = BuiltinPalette::colors(m_light);
+    if (builtin.contains(key))
+        return builtin.value(key).value<QColor>();
+    return BuiltinPalette::foreground(m_light);
 }
 
 QVariantMap Theme::colors() const {
+    if (!m_omarchyTheme)
+        return BuiltinPalette::colors(m_light);
     QVariantMap colors;
     for (auto it = fallbackColors().begin(); it != fallbackColors().end(); ++it)
         colors.insert(it.key(), it.value());
@@ -244,6 +269,8 @@ QVariantMap Theme::colors() const {
 
 // Black or white, whichever reads on the accent (WCAG relative luminance).
 QColor Theme::accentForeground() const {
+    if (!m_omarchyTheme)
+        return BuiltinPalette::accentForeground(m_light);
     return luminance(accent()) > .179 ? QColor("black") : QColor("white");
 }
 
@@ -266,17 +293,28 @@ void Theme::reload() {
         if (QFileInfo::exists(path))
             m_watcher.addPath(path);
 
-    const Palette palette = readThemeColors(m_directory + "/theme/colors.toml");
-    const bool light = palette.colors.isEmpty() ? false : palette.light;
-    // The user's size wins over the theme's, which wins over the shell's 12.
+    const std::optional<bool> envLight = BuiltinPalette::envLightOverride();
+    const Palette palette = envLight.has_value() ? Palette{} : readThemeColors(m_directory + "/theme/colors.toml");
+    const bool omarchyTheme = !palette.colors.isEmpty();
+    const bool light = omarchyTheme ? palette.light : BuiltinPalette::detectLightMode();
+    const int radius = m_hasHyprland ? m_radius : (omarchyTheme ? 0 : 6);
+    // The user's size wins over the theme's, which wins over Qt's font or 12.
     int textSize = readTextSize(m_shellConfig);
     if (textSize <= 0)
         textSize = readTextSize(m_directory + "/theme/shell.toml");
+    if (textSize <= 0 && qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+        const int pt = QGuiApplication::font().pointSize();
+        if (pt > 0)
+            textSize = qBound(12, pt, 18);
+    }
     if (textSize <= 0)
         textSize = 12;
-    if (palette.colors != m_colors || light != m_light || textSize != m_textSize) {
+    if (palette.colors != m_colors || omarchyTheme != m_omarchyTheme || light != m_light || radius != m_radius
+        || textSize != m_textSize) {
         m_colors = palette.colors;
+        m_omarchyTheme = omarchyTheme;
         m_light = light;
+        m_radius = radius;
         m_textSize = textSize;
         emit changed();
     }

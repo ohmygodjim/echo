@@ -1,0 +1,10 @@
+# Switches a user's engine to another VPN they approved before (%i is
+# USER:ID). polkit lets each user start their own without a password.
+[Unit]
+Description=Switch Echo's VPN (%i)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/echo-torrent/echo-lock use %i
+TimeoutStartSec=300
+SyslogIdentifier=echo-torrent-use

@@ -10,6 +10,7 @@
 #include "engine.h"
 #include "instance.h"
 #include "movies.h"
+#include "setup.h"
 #include "theme.h"
 #include "torrents.h"
 #include "vpn.h"
@@ -74,4 +75,13 @@ struct ThemeSingleton {
     QML_SINGLETON
 public:
     static Theme *create(QQmlEngine *, QJSEngine *) { return handOut(Instance<Theme>::ptr); }
+};
+
+struct SetupSingleton {
+    Q_GADGET
+    QML_FOREIGN(Setup)
+    QML_NAMED_ELEMENT(Setup)
+    QML_SINGLETON
+public:
+    static Setup *create(QQmlEngine *, QJSEngine *) { return handOut(Instance<Setup>::ptr); }
 };

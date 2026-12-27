@@ -322,6 +322,9 @@ void Keeper::guardDrives(const QJsonArray &list) {
                 if (!mount.isEmpty() && state.known.value(mount) != drive.uuid)
                     m_store.update([&](Prepare::State &s) { s.known.insert(mount, drive.uuid); });
             } else if (lostUuid.isEmpty() || lostUuid == drive.uuid) {
+                // Its unit binds folders in as they are at a start.
+                if (m_options.foldersBound && !m_seen.contains(mount))
+                    restartEngine();
                 // Back: checked first, then filled if need be, then started.
                 m_store.update([&](Prepare::State &s) {
                     const QStringList resume = s.drives.value(mount).resume;
@@ -493,6 +496,14 @@ std::pair<QString, QString> Keeper::ejectDrive(const QString &mount) {
                     // Looked at: a filesystem still mounted anywhere isn't flushed.
                     for (int i = 0; i < 25; ++i) {
                         const QList<Holders::Holder> left = Holders::mounting(drive.device);
+                        // The engine's unit still has its folder bound in: a
+                        // new start of it doesn't.
+                        if (m_options.foldersBound && !restarted
+                            && std::any_of(left.cbegin(), left.cend(),
+                                           [this](const Holders::Holder &h) { return h.pid == m_pid; })) {
+                            restartEngine();
+                            restarted = true;
+                        }
                         if (left.isEmpty()) {
                             // The whole disk is unplugged, not one filesystem.
                             const QStringList others =

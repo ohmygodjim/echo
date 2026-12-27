@@ -51,6 +51,14 @@ else()
 endif()
 set(ECHO_TORRENT_ENGINE_CACHE "${default_cache}" CACHE PATH "Folder holding the engine's git objects")
 
+# A package build has no network: it hands over the release's unpacked source
+# (checked by the packaging's own sums), and nothing is fetched.
+set(ECHO_TORRENT_ENGINE_SOURCE "" CACHE PATH "Unpacked engine source to build instead of fetching it")
+set(engine_source)
+if(ECHO_TORRENT_ENGINE_SOURCE)
+  set(engine_source -DSOURCE_DIR=${ECHO_TORRENT_ENGINE_SOURCE})
+endif()
+
 set(engine_binary ${CMAKE_CURRENT_BINARY_DIR}/echo-torrent-engine)
 
 # Runs on every build and costs one process: an engine that can't start is
@@ -63,7 +71,7 @@ add_custom_command(OUTPUT ${engine_binary}
   COMMAND ${CMAKE_COMMAND}
           -DVERSION=${ENGINE_VERSION} -DCOMMIT=${ENGINE_COMMIT}
           -DCACHE_DIR=${ECHO_TORRENT_ENGINE_CACHE} -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
-          -DCXX_COMPILER=${CMAKE_CXX_COMPILER}
+          -DCXX_COMPILER=${CMAKE_CXX_COMPILER} ${engine_source}
           -P ${CMAKE_CURRENT_SOURCE_DIR}/build-engine.cmake
   DEPENDS version.cmake build-engine.cmake fetch-source.py
   COMMENT "Building Echo's engine (Transmission ${ENGINE_VERSION})"
@@ -88,7 +96,7 @@ install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/third-party-licenses/ DESTINATION 
 
 # The engine itself, over its RPC, on 127.0.0.1 in a scratch folder.
 find_program(PYTHON3 python3)
-if(PYTHON3)
+if(PYTHON3 AND BUILD_TESTING)
   add_test(NAME engine_binary_tests
     COMMAND ${PYTHON3} -I ${CMAKE_SOURCE_DIR}/tests/bundle/engine_test.py
             ${engine_binary} ${ENGINE_VERSION} ${CMAKE_SOURCE_DIR}/tests/system)

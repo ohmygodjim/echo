@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -14,9 +15,11 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "appnames.h"
 #include "drive.h"
 #include "health.h"
 #include "probe.h"
@@ -65,7 +68,7 @@ public:
     }
 
     static QString shut(const QString &folder) {
-        return tr("Echo's engine isn't allowed into %1. Run echo-torrent update --finish to let it in").arg(folder);
+        return tr("Echo's engine isn't allowed into %1. Click \"Allow folders\" in Echo to let it in").arg(folder);
     }
 };
 
@@ -74,6 +77,41 @@ bool within(const QString &folder, const QString &root) {
 }
 
 } // namespace
+
+RootSide::TunnelRecord RpcOptions::readRecord() const {
+    if (tunnelRecord.isEmpty())
+        return {};
+    return RootSide::readTunnelRecord(RootSide::readRecordFile(tunnelRecord, recordOwner));
+}
+
+// 1.0's names for this user, unless a 0.1 install is here.
+void RpcOptions::useRootSide(const QString &user, uid_t uid) {
+    tunnelRecord = QString("%1/%2/tunnel.json").arg(AppNames::kTunnelRecordDir, user);
+    if (legacy)
+        return;
+    const QString own = QString("%1/%2/").arg(AppNames::kSystemConfigDir, user);
+    approvalsFile = own + "vpn.json";
+    allowedFile = own + "folders.json";
+    foldersBound = true;
+    unit = QString("echo-torrent-engine@%1.service").arg(user);
+    useUnit = QString("echo-torrent-use@%1:").arg(user);
+    socketPath = QString("/run/echo-torrent-engine/%1/rpc.sock").arg(user);
+    lockCommand = {"pkexec", AppNames::kLockHelper};
+    startCommand = {"systemctl", "--no-ask-password", "start", unit};
+    restartCommand = {"systemctl", "--no-ask-password", "restart", unit};
+    // Two users' engines on one tunnel address need a port each.
+    peerPort = EnginePolicy::kPeerPort + int(uid % 100);
+    // Nothing until the record says which tunnel, never a compiled-in one.
+    vpnInterface.clear();
+    bindV4 = EnginePolicy::kNoAddress;
+}
+
+void RpcOptions::useLock(const RootSide::TunnelRecord &record) {
+    if (!record.valid)
+        return;
+    vpnInterface = record.interface;
+    bindV4 = record.v4.isEmpty() ? QString(EnginePolicy::kNoAddress) : record.v4;
+}
 
 bool RpcOptions::engineAllowed(const QString &folder) const {
     QFile file(allowedFile);
@@ -132,6 +170,72 @@ QString engineRestartProblem(RpcOptions options) {
     return engineStartProblem(options);
 }
 
+QString RpcOptions::backupBrokenConfig(const QString &configDir) {
+    const QString source = configDir + "/echo-torrent.json";
+    if (!QFile::exists(source))
+        return {};
+    for (int n = 0; n < 1000; ++n) {
+        const QString name = n == 0 ? QStringLiteral("echo-torrent.json.broken")
+                                    : QStringLiteral("echo-torrent.json.broken.%1").arg(n);
+        const QString target = configDir + '/' + name;
+        if (QFile::exists(target))
+            continue;
+        if (QFile::rename(source, target))
+            return name;
+        return {};
+    }
+    return {};
+}
+
+void RpcOptions::readConfig() {
+    QJsonObject config;
+    configBroken = false;
+    configBackupName.clear();
+    QFile file(configDir + "/echo-torrent.json");
+    if (file.open(QIODevice::ReadOnly)) {
+        const QJsonDocument document = QJsonDocument::fromJson(file.read(1 << 20));
+        config = document.object();
+        configBroken = !document.isObject();
+    } else {
+        configBroken = file.exists();
+    }
+    for (const char *key : {"downloadDir", "moviesDir", "mount"}) {
+        const QJsonValue value = config.value(key);
+        const QString text = value.toString();
+        // An empty mount says there is none to wait for.
+        if (!value.isUndefined()
+            && !(value.isString() && (QDir::isAbsolutePath(text) || (text.isEmpty() && qstrcmp(key, "mount") == 0))))
+            configBroken = true;
+    }
+    const auto folder = [&config](const char *key, const QString &fallback) {
+        const QString value = config.value(key).toString();
+        return QDir::isAbsolutePath(value) ? QDir::cleanPath(value) : fallback;
+    };
+    downloadDir = folder("downloadDir", QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
+    const QString mount = config.value("mount").toString();
+    downloadMount = !config.contains("mount") ? Probe::requiredMount(downloadDir)
+        : mount.isEmpty()                       ? QString()
+                                                : QDir::cleanPath(mount);
+    // A film library beside the downloads on a drive, else the videos folder.
+    moviesDir = folder("moviesDir", downloadMount.isEmpty()
+                             ? QStandardPaths::writableLocation(QStandardPaths::MoviesLocation) + "/Movies"
+                             : downloadMount + "/Movies");
+    moviesMount = Probe::requiredMount(moviesDir);
+    if (moviesMount.isEmpty() && moviesDir.startsWith(downloadMount + "/"))
+        moviesMount = downloadMount;
+    if (configBroken) {
+        configBackupName = backupBrokenConfig(configDir);
+        filmsEnabled = false;
+        filmsOff = true;
+        return;
+    }
+    // A 0.1 install has no switch and always had films. Off only where the
+    // settings say so in as many words: then nothing is renamed or moved.
+    const QJsonValue films = config.value("filmsEnabled");
+    filmsEnabled = films.toBool(legacy);
+    filmsOff = films.isBool() && !films.toBool();
+}
+
 RpcOptions RpcOptions::fromEnvironment(bool commandLine) {
     RpcOptions o;
     o.commandLine = commandLine;
@@ -140,41 +244,8 @@ RpcOptions RpcOptions::fromEnvironment(bool commandLine) {
         ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/echo-torrent"
         : QDir::cleanPath(QDir().absoluteFilePath(override));
     o.engineDir = o.configDir + "/engine";
-
-    QJsonObject config;
-    QFile file(o.configDir + "/echo-torrent.json");
-    if (file.open(QIODevice::ReadOnly)) {
-        const QJsonDocument document = QJsonDocument::fromJson(file.read(1 << 20));
-        config = document.object();
-        o.configBroken = !document.isObject();
-    } else {
-        o.configBroken = file.exists();
-    }
-    for (const char *key : {"downloadDir", "moviesDir", "mount"}) {
-        const QJsonValue value = config.value(key);
-        const QString text = value.toString();
-        // An empty mount says there is none to wait for.
-        if (!value.isUndefined()
-            && !(value.isString() && (QDir::isAbsolutePath(text) || (text.isEmpty() && qstrcmp(key, "mount") == 0))))
-            o.configBroken = true;
-    }
-    const auto folder = [&config](const char *key, const QString &fallback) {
-        const QString value = config.value(key).toString();
-        return QDir::isAbsolutePath(value) ? QDir::cleanPath(value) : fallback;
-    };
-    o.downloadDir = folder("downloadDir", QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
-    const QString mount = config.value("mount").toString();
-    o.downloadMount = !config.contains("mount") ? Probe::requiredMount(o.downloadDir)
-        : mount.isEmpty()                       ? QString()
-                                                : QDir::cleanPath(mount);
-    // A film library beside the downloads on a drive, else the videos folder.
-    o.moviesDir = folder("moviesDir", o.downloadMount.isEmpty()
-                             ? QStandardPaths::writableLocation(QStandardPaths::MoviesLocation) + "/Movies"
-                             : o.downloadMount + "/Movies");
-    o.moviesMount = Probe::requiredMount(o.moviesDir);
-    if (o.moviesMount.isEmpty() && o.moviesDir.startsWith(o.downloadMount + "/"))
-        o.moviesMount = o.downloadMount;
-
+    o.legacy = override.isEmpty() && QFile::exists(AppNames::kOldEngineUnitFile);
+    o.readConfig();
     // Not asked of Qt: the engine's unit has no such folder, and Qt would make one.
     const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR", "/run/user/" + QString::number(::getuid()));
     const QString self = QCoreApplication::applicationFilePath();
@@ -186,7 +257,6 @@ RpcOptions RpcOptions::fromEnvironment(bool commandLine) {
         o.allowedFile = "/etc/echo-torrent/folders.json";
         o.progressFile = runtime + "/echo-torrent/prepare.json";
         o.unit = "echo-torrent-engine.service";
-        o.lockStopped = "/run/echo-torrent-lock/" + o.unit + "/stopped";
         o.keeperStays = true;
         // Never a password dialog: the polkit rule allows it or it fails.
         o.startCommand = {"systemctl", "--no-ask-password", "start", o.unit};
@@ -205,6 +275,9 @@ RpcOptions RpcOptions::fromEnvironment(bool commandLine) {
     }
     // Yours to set, in the file the engine can't write: a program by its full
     // path and its arguments, run as they are, without a shell.
+    QJsonObject config;
+    if (QFile file(o.configDir + "/echo-torrent.json"); file.open(QIODevice::ReadOnly))
+        config = QJsonDocument::fromJson(file.read(1 << 20)).object();
     for (const QJsonValue &value : config.value("vpnConnectCommand").toArray()) {
         if (!value.isString()) {
             o.vpnConnectCommand.clear();
@@ -218,8 +291,15 @@ RpcOptions RpcOptions::fromEnvironment(bool commandLine) {
     if (QDir::isAbsolutePath(state))
         o.vpnStateFile = state;
 
+    // A moved directory (a test, or the updater's trial) has no unit, so no lock.
+    if (const passwd *user = override.isEmpty() ? ::getpwuid(::getuid()) : nullptr)
+        o.useRootSide(QString::fromLocal8Bit(user->pw_name), user->pw_uid);
+    o.watchUnit = AppNames::kWatchUnit;
+    o.useLock(o.readRecord());
+
     if (commandLine) {
-        o.silentAfterMs = 1500;
+        o.silentAfterMs
+ = 1500;
         o.requestTimeoutMs = 8000;
         o.actionTimeoutMs = 6000;
     }
@@ -294,6 +374,19 @@ bool repairEngineSettings(const RpcOptions &options, QString *keptAs) {
         return ::lstat(QFile::encodeName(options.engineDir).constData(), &info) != 0 && errno == ENOENT;
     if (SafeFile::kind(folder, kSettings) == SafeFile::Missing || engineSettingsTied(options))
         return true;
+    // A tunnel's address changes with the server. Where only that differs, it
+    // is written in place, with nothing kept beside it.
+    if (QByteArray now; SafeFile::read(folder, kSettings, (1 << 20) + 1, &now)) {
+        QJsonObject settings = QJsonDocument::fromJson(now).object();
+        const QString key = settings.contains("bind_address_ipv4") ? "bind_address_ipv4" : "bind-address-ipv4";
+        const QHostAddress before(settings.value(key).toString());
+        if (before.protocol() == QAbstractSocket::IPv4Protocol && !before.isLoopback()
+            && before != QHostAddress(QHostAddress::AnyIPv4)
+            && EnginePolicy::unsafeSetting(now, before.toString(), options.bindV6).isEmpty()) {
+            settings.insert(key, options.bindV4);
+            return SafeFile::replace(folder, kSettings, QJsonDocument(settings).toJson());
+        }
+    }
     // Anything but a plain file is removed, and nothing of it kept: a link's
     // target is none of the engine's business.
     if (!SafeFile::clear(folder, kSettings))
@@ -332,7 +425,11 @@ bool RpcOptions::needsFill(const QString &folder) const {
     return Drive::typeLacksSparse(Drive::at(Drive::mountOf(real.isEmpty() ? folder : real)).type);
 }
 
-bool engineMayStart(const RpcOptions &options, qint64 pid, const QJsonObject &session) {
+bool engineMayStart(const RpcOptions &given, qint64 pid, const QJsonObject &session) {
+    // The record as it is now: the helper's options are older than a lock
+    // changed since.
+    RpcOptions options = given;
+    options.useLock(options.readRecord());
     if (pid <= 0 || session.value("lpd_enabled").toBool(true) || session.value("port_forwarding_enabled").toBool(true))
         return false;
     const int port = session.value("peer_port").toInt();

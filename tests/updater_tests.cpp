@@ -1733,6 +1733,100 @@ private slots:
         QVERIFY2(u.w.install(u.item()), qPrintable(u.w.last().text));
     }
 
+    // ---- a packaged copy
+
+    void aPackagedCopyNeverInstalls_data() {
+        QTest::addColumn<QString>("kind");
+        QTest::newRow("echo") << "echo";
+        QTest::newRow("engine") << "engine";
+    }
+    void aPackagedCopyNeverInstalls() {
+        QFETCH(QString, kind);
+        World w;
+        w.o.packageUpdate = "paru -Syu echo-torrent";
+        const Item item = kind == "echo" ? w.echoItem() : Item{"engine", "4.1.5", "4.1.6", false, {}, commit};
+        QVERIFY(!w.install(item));
+        QVERIFY2(w.last().text.contains("paru -Syu echo-torrent"), qPrintable(w.last().text));
+        QCOMPARE(read(w.o.appBinary), QByteArray("0.1.0"));
+        QCOMPARE(read(w.o.engineBinary), QByteArray("4.1.5"));
+        QVERIFY(w.commands.isEmpty()); // nothing fetched, built or stopped
+    }
+
+    void aPackagedCopyOnlySaysHowToUpdate() {
+        World w;
+        w.o.packageUpdate = "paru -Syu echo-torrent";
+        w.tags = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/tags/v0.2.0\n";
+        const Memory memory = checkAndRemember(w.o);
+        QCOMPARE(memory.offered().size(), 1);
+        Updates updates(w.o, {});
+        bool launched = false;
+        updates.launch = [&](const QString &) { return launched = true; };
+        QVERIFY(updates.packaged());
+        updates.install("echo");
+        QCOMPARE(updates.state(), Updates::Ready);
+        QVERIFY2(updates.progressText().contains("paru -Syu echo-torrent"), qPrintable(updates.progressText()));
+        QVERIFY(!launched);
+        QCOMPARE(w.at("clone"), -1);
+    }
+
+    // A record a source install left behind is not a packaged copy's to act on.
+    void aPackagedCopyRecoversNothing() {
+        World w;
+        w.o.packageUpdate = "paru -Syu echo-torrent";
+        write(w.o.stateDir + "/swap.json", "{\"kind\": \"echo\", \"from\": \"0.0.9\", \"version\": \"0.1.0\"}");
+        write(w.o.appBinary + ".previous", "0.0.9");
+        QVERIFY(!interrupted(w.o));
+        QVERIFY(recover(w.o, [](const Progress &) {}));
+        QCOMPARE(read(w.o.appBinary), QByteArray("0.1.0"));
+        QVERIFY(w.commands.isEmpty());
+    }
+
+    // After the package manager replaced the files under a running engine.
+    void anEngineOlderThanItsFilesIsOfferedARestart() {
+        World w;
+        w.o.socketFile = w.dir.filePath("run/rpc.sock");
+        write(w.o.socketFile, "");
+        const auto startedAt = [&](int secondsFromNow) {
+            QFile socket(w.o.socketFile);
+            QVERIFY(socket.open(QIODevice::ReadWrite));
+            QVERIFY(socket.setFileTime(QDateTime::currentDateTime().addSecs(secondsFromNow),
+                                       QFileDevice::FileModificationTime));
+        };
+        startedAt(-3600);
+        QVERIFY(!engineStale(w.o)); // built from source: its updater restarts it
+        w.o.packageUpdate = "paru -Syu echo-torrent";
+        QVERIFY(engineStale(w.o));
+        const QList<Item> items = offered(w.o, {});
+        QCOMPARE(items.size(), 1);
+        QCOMPARE(items[0].kind, QString("system"));
+        QCOMPARE(items[0].latest, QString("restart"));
+        startedAt(3600);
+        QVERIFY(!engineStale(w.o));
+        QVERIFY(QFile::remove(w.o.socketFile));
+        QVERIFY(!engineStale(w.o)); // not running
+    }
+
+    void packagedSystemFilesMustBeTheOwnersAlone() {
+        World w;
+        const auto plain = [](const QString &path, bool folder) {
+            QFile::Permissions mode = QFile::ReadOwner | QFile::WriteOwner | QFile::ReadGroup | QFile::ReadOther;
+            if (folder)
+                mode |= QFile::ExeOwner | QFile::ExeGroup | QFile::ExeOther;
+            return QFile::setPermissions(path, mode);
+        };
+        for (const char *folder : {"", "/bin", "/share", "/share/system"})
+            QVERIFY(plain(w.o.systemDir + folder, true));
+        const QString unit = w.o.systemDir + "/share/system/echo-torrent-engine.service.in";
+        QVERIFY(plain(unit, false) && plain(w.o.systemDir + "/bin/install-system", false));
+        w.o.packageOwner = ::getuid();
+        QCOMPARE(packagedSystemFiles(w.o), QString());
+        w.o.packageOwner = ::getuid() + 1; // somebody else's
+        QVERIFY(!packagedSystemFiles(w.o).isEmpty());
+        w.o.packageOwner = ::getuid();
+        QVERIFY(QFile::setPermissions(unit, QFile::ReadOwner | QFile::WriteOwner | QFile::WriteOther));
+        QVERIFY(!packagedSystemFiles(w.o).isEmpty());
+    }
+
     void startUpCheckCanBeSwitchedOff() {
         World w;
         Updates updates(w.o, {});

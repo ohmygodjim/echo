@@ -4,12 +4,14 @@
 
 Session::Session(std::unique_ptr<Backend> backend, QObject *parent)
     : QObject(parent), m_backend(std::move(backend)), engine(m_backend.get()), torrents(m_backend.get(), &engine),
-      details(m_backend.get(), &engine), vpn(m_backend.get()), movies(m_backend.get(), &engine, &torrents) {
+      details(m_backend.get(), &engine), vpn(m_backend.get()), movies(m_backend.get(), &engine, &torrents),
+      setup(m_backend.get()) {
     Instance<Engine>::ptr = &engine;
     Instance<Torrents>::ptr = &torrents;
     Instance<Details>::ptr = &details;
     Instance<Vpn>::ptr = &vpn;
     Instance<Movies>::ptr = &movies;
+    Instance<Setup>::ptr = &setup;
     connect(m_backend.get(), &Backend::ready, this, [this] {
         m_ready = true;
         for (const QString &target : std::exchange(m_waiting, {}))
@@ -23,6 +25,7 @@ Session::~Session() {
     Instance<Details>::ptr = nullptr;
     Instance<Vpn>::ptr = nullptr;
     Instance<Movies>::ptr = nullptr;
+    Instance<Setup>::ptr = nullptr;
 }
 
 void Session::open(const QStringList &targets) {

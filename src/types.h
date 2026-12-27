@@ -7,6 +7,22 @@
 #include <QVariantMap>
 
 #include "engine.h"
+#include "lockstate.h"
+
+// A tunnel detect() found, one map in Vpn.detected.
+struct Tunnel {
+    QString interface;
+    QString provider; // a recognised name, else empty
+    QString kind;     // "wireguard", "ovpn" or "tun"
+    bool connected = false;
+    bool carriesPublicRoute = false;
+    bool usable = false;
+    QString unusableReason; // translated, empty when usable
+    bool canConnect = false;
+    QString location;
+    bool approved = false; // switching to it asks for no password
+    bool onDemand = false; // may be absent while down
+};
 
 struct EngineStatus {
     Engine::State state = Engine::Stopped;
@@ -97,6 +113,31 @@ struct VpnStatus {
     bool locked = false;
     bool exposed = false; // the running engine can reach outside the tunnel
     QString statusText;
+    Lock::State lockState = Lock::State::None; // only On means protected
+    bool applying = false;
+    QString applyMessage;
+    bool configured = false;
+    QString providerName;
+    QString interfaceName;     // what the root side holds
+    QString selectedInterface; // what was picked; empty: the one held
+    bool canConnect = false;
+    QString connectError;
+    bool scanning = false;
+    QList<Tunnel> detected;
+};
+
+struct SetupStatus {
+    bool needsSetup = false;
+    bool applying = false;
+    QString applyMessage;
+    QString lastError;
+    QString downloadDir;
+    bool downloadDirOnRemovable = false;
+    bool downloadDirNeedsPrealloc = false;
+    bool filmsEnabled = false;
+    QString filmsDir;
+    bool foldersPendingApply = false;
+    bool engineRestartNeeded = false;
 };
 
 // What Echo did, or offers to do, about one torrent's name (names.h).

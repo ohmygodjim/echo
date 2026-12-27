@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "tunnelprobe.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -40,6 +41,7 @@ QString usage() {
            "echo-torrent pause HASH | resume HASH           pause or resume one torrent\n"
            "echo-torrent pause-all | resume-all             pause or resume everything\n"
            "echo-torrent eject                              pause what is on the drive and unmount it\n"
+           "echo-torrent self-test                          from the engine's unit: is it really shut in?\n"
            "echo-torrent engine-check                       say whether the engine may be started\n"
            "echo-torrent prepare                            the helper its service runs\n"
            "echo-torrent update --check [--json]            look for newer versions\n"
@@ -67,6 +69,8 @@ Command parseCommandLine(const QStringList &arguments, const QString &directory)
         command.hash = rest.takeFirst().toLower();
     } else if (first == "engine-check")
         command.kind = Command::EngineCheck;
+    else if (first == "self-test")
+        command.kind = Command::SelfTest;
     else if (first == "prepare")
         command.kind = Command::Prepare;
     else if (first == "pause-all")
@@ -117,14 +121,23 @@ QJsonObject statusJson(const Session &session) {
                                 {"prepareAhead", t.value("prepareAhead").toInt()},
                                 {"error", t.value("errorText").toString()}};
     }
+    // Running but not proven protected is blocked.
+    const bool running = session.engine.state() != Engine::Stopped && session.engine.state() != Engine::Error;
+    const bool blocked = running && session.vpn.lockState() != "on";
     return {{"engine", Engine::stateName(session.engine.state())},
             {"engineText", session.engine.stateText()},
             {"vpn", QJsonObject{{"connected", session.vpn.connected()},
                                 {"locked", session.vpn.locked()},
                                 {"exposed", session.vpn.exposed()},
-                                {"blocked", session.engine.vpnBlocked()},
+                                {"blocked", blocked},
                                 {"location", session.vpn.location()},
-                                {"statusText", session.vpn.statusText()}}},
+                                {"statusText", session.vpn.statusText()},
+                                {"lockState", session.vpn.lockState()},
+                                {"configured", session.vpn.configured()},
+                                {"provider", session.vpn.providerName()},
+                                {"interface", session.vpn.interfaceName()},
+                                {"pendingApply", session.vpn.pendingApply()}}},
+
             {"driveMounted", session.engine.driveMounted()},
             {"driveName", session.engine.driveName()},
             {"driveRemovable", session.engine.driveRemovable()},
@@ -143,6 +156,14 @@ int runCommand(const Command &command, Session &session, QTextStream &out, QText
     if (command.kind == Command::Version) {
         out << "echo-torrent " << QCoreApplication::applicationVersion() << Qt::endl;
         return 0;
+    }
+    // The engine's unit runs this inside its restrictions, before any other
+    // layer of the lock is loaded.
+    if (command.kind == Command::SelfTest) {
+        if (TunnelProbe::restrictionHolds())
+            return 0;
+        err << "The engine isn't restricted to the VPN's interface, so it wasn't started" << Qt::endl;
+        return 1;
     }
     // The engine's unit runs this before it starts the daemon.
     if (command.kind == Command::EngineCheck) {
