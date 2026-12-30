@@ -321,7 +321,7 @@ Rectangle {
                             AccentButton {
                                 id: moveButton
                                 Layout.fillWidth: true
-                                text: qsTr("Move & Keep Seeding")
+                                text: qsTr("Move")
                                 fontPixelSize: Math.max(10, Theme.textSize - 1)
                                 enabled: inlineFolderField.text.trim().length > 0
                                          && !drawer.movieSuggestion.exists

@@ -162,7 +162,7 @@ Dialog {
             }
 
             AccentButton {
-                text: qsTr("Move & Keep Seeding")
+                text: qsTr("Move")
                 enabled: folderField.text.trim().length > 0
                          && !root.suggestion.exists
                          && Movies.movingHash.length === 0

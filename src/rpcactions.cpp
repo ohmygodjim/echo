@@ -1138,24 +1138,16 @@ void RpcBackend::moveRelocate(const std::shared_ptr<Move> &move) {
 }
 
 // The daemon keeps a move in memory until its next save or a stop: after a
-// crash it would look for the files where they were. Stopping writes it out. A
-// paused torrent is left to the daemon's own periodic save.
+// crash it would look for the files where they were. Stopping writes it out
+// and stops seeding. A paused torrent is left to the daemon's own periodic save.
 void RpcBackend::saveMove(const std::shared_ptr<Move> &move, const QString &message) {
     if (!move->running)
         return moveFinished(move, true, message);
     rpc("torrent_stop", {{"ids", one(move->hash)}}, m_options.actionTimeoutMs,
-        [this, move, message](const RpcReply &) {
-            // A start sent before the stop has landed is lost.
+        [this, move](const RpcReply &) {
             waitFor(move->hash, {"status"}, [](const QJsonObject &t) { return t.value("status").toInt(-1) == 0; },
-                [this, move, message](bool, bool, const QJsonObject &) {
-                    ifTied([this, move, message] {
-                        rpc("torrent_start", {{"ids", one(move->hash)}}, m_options.actionTimeoutMs,
-                            [this, move, message](const RpcReply &) { moveFinished(move, true, message); });
-                    }, [this, move] {
-                        moveFinished(move, true,
-                                     tr("Moved to %1. It stays paused until the engine is seen to be on the VPN")
-                                         .arg(move->target));
-                    });
+                [this, move](bool, bool, const QJsonObject &) {
+                    moveFinished(move, true, tr("Moved to %1").arg(move->folderName));
                 }, m_options.actionTimeoutMs);
         });
 }

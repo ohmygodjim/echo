@@ -55,7 +55,7 @@ ProtectSystem=strict
 TemporaryFileSystem=/run:ro
 TemporaryFileSystem=/mnt:ro /srv:ro
 TemporaryFileSystem=/dev/shm
-InaccessiblePaths=-/media
+TemporaryFileSystem=/media:ro
 # This user's own tunnel record, root's to write.
 BindReadOnlyPaths=/run/echo-torrent/%i
 PrivateTmp=yes

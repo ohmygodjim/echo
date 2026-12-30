@@ -201,8 +201,8 @@ Item {
     readonly property real glyphOpacity: {
         if (glyphCrossed) return 1.0
         if (downloadingCount > 0 || anyPreparing) return 1.0
-        if (engineRunning && upRate >= 10240) return 0.65
-        return 0.45
+        if (engineRunning && upRate >= 10240) return 0.95
+        return 0.85
     }
 
     readonly property string barLabel: {

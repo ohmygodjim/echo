@@ -29,7 +29,7 @@ Item {
         ShapePath {
             fillColor: "transparent"
             strokeColor: root.strokeColor
-            strokeWidth: 2.0
+            strokeWidth: 2.6
             capStyle: ShapePath.RoundCap
             joinStyle: ShapePath.RoundJoin
 
@@ -40,7 +40,7 @@ Item {
         ShapePath {
             fillColor: "transparent"
             strokeColor: root.strokeColor
-            strokeWidth: 2.0
+            strokeWidth: 2.6
             capStyle: ShapePath.RoundCap
             joinStyle: ShapePath.RoundJoin
 
@@ -52,7 +52,7 @@ Item {
         ShapePath {
             fillColor: "transparent"
             strokeColor: root.strokeColor
-            strokeWidth: 2.0
+            strokeWidth: 2.6
             capStyle: ShapePath.RoundCap
             joinStyle: ShapePath.RoundJoin
 
@@ -70,7 +70,7 @@ Item {
         ShapePath {
             fillColor: "transparent"
             strokeColor: root.strokeColor
-            strokeWidth: 2.0
+            strokeWidth: 2.6
             capStyle: ShapePath.RoundCap
             joinStyle: ShapePath.RoundJoin
 
@@ -100,7 +100,7 @@ Item {
         ShapePath {
             fillColor: "transparent"
             strokeColor: root.strokeColor
-            strokeWidth: 2.0
+            strokeWidth: 2.4
             capStyle: ShapePath.RoundCap
             joinStyle: ShapePath.RoundJoin
 

@@ -1,5 +1,15 @@
 # Changes
 
+## 1.0.1 — 2026-12-30
+
+- **Move stops seeding:** Renamed "Move & Keep Seeding" to "Move"; moving a
+  finished torrent flushes its new location to disk via `torrent_stop` and
+  leaves it paused instead of restarting seeding.
+- **Mount namespace fix:** Replaced `InaccessiblePaths=-/media` with
+  `TemporaryFileSystem=/media:ro` in `echo-torrent-engine@.service`.
+- **Bolder bar widget glyph:** Raised idle/seeding glyph opacity and increased
+  arc/alert stroke widths for better legibility in the top bar.
+
 ## 1.0.0 — Unreleased
 
 Echo 1.0 widens Echo from a single-setup Omarchy app to a general Linux torrent
