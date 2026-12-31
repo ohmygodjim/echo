@@ -83,6 +83,14 @@ private slots:
                                 " {state: 'downloading', sizeBytes: 100, doneBytes: 50}]", "50%");
         row("no size at all", "[{state: 'downloading', sizeBytes: 0, doneBytes: 0}]", "");
         row("older app", "[{state: 'downloading', progress: 0.999}, {state: 'downloading', progress: 0.5}]", "74%");
+        row("exact percent", "[{state: 'downloading', sizeBytes: 100, doneBytes: 29}]", "29%");
+        row("no done bytes", "[{state: 'downloading', sizeBytes: 100, progress: 0.29}]", "29%");
+        row("older app exact percent", "[{state: 'downloading', progress: 0.29}]", "29%");
+        row("older app single precision", "[{state: 'downloading', progress: 0.28999999165534973}]", "29%");
+        row("older app nearly there", "[{state: 'downloading', progress: 0.996}]", "99%");
+        row("older app last byte", "[{state: 'downloading', progress: 0.999999999999}]", "99%");
+        row("no done bytes last byte", "[{state: 'downloading', sizeBytes: 1000000000000, progress: 0.999999999999}]", "99%");
+        row("last byte", "[{state: 'downloading', sizeBytes: 1000000000000, doneBytes: 999999999999}]", "99%");
         row("checking", "[{state: 'checking', sizeBytes: 100, doneBytes: 50}]", "");
         row("preparing", "[{state: 'preparing', progress: 0}]", "");
         row("vpn", one, "label.vpn", "vpnExposed: true");

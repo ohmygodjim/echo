@@ -197,6 +197,12 @@ Item {
         if (vpnDown && hasTorrents) return tr("label.vpn")
         if (!engineRunning) return ""
         if (downloadingCount > 0) {
+            // The engine's progress is single precision (29 of 100 pieces is
+            // 0.28999999), so count it in whole millionths, unfinished below all.
+            const millionths = function(p) {
+                const f = Math.max(0, Math.min(1, Number(p) || 0))
+                return f < 1 ? Math.min(999999, Math.round(f * 1000000)) : 1000000
+            }
             let hasSizeBytes = false
             for (let i = 0; i < torrents.length; i++) {
                 const t = torrents[i]
@@ -215,13 +221,13 @@ Item {
                     if (size <= 0) continue
                     const rawDone = t.doneBytes !== undefined && t.doneBytes !== null
                         ? (Number(t.doneBytes) || 0)
-                        : (Number(t.progress) || 0) * size
+                        : millionths(t.progress) * size / 1000000
                     const done = Math.max(0, Math.min(size, rawDone))
                     totalSize += size
                     totalDone += done
                 }
                 if (totalSize > 0) {
-                    return Math.floor(Math.max(0, Math.min(1, totalDone / totalSize)) * 100) + "%"
+                    return Math.floor(totalDone * 100 / totalSize) + "%"
                 }
                 return ""
             }
@@ -229,9 +235,9 @@ Item {
             for (let i = 0; i < torrents.length; i++) {
                 const t = torrents[i]
                 if (t.state !== "downloading") continue
-                sum += Math.max(0, Math.min(1, Number(t.progress) || 0))
+                sum += millionths(t.progress)
             }
-            return Math.floor((sum / downloadingCount) * 100) + "%"
+            return Math.floor(sum / downloadingCount / 10000) + "%"
         }
         return ""
     }
