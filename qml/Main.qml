@@ -534,6 +534,9 @@ ApplicationWindow {
         }
         focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        // The menu button closes Settings and opens the menu in one click: the
+        // menu keeps the keyboard.
+        onClosed: if (appMenu.visible) appMenu.forceActiveFocus()
         background: Rectangle {
             color: win.surfaceColor
             border.color: win.borderColor
@@ -1102,6 +1105,15 @@ ApplicationWindow {
                             x: win.rightToLeft ? 0 : (menuBtn.width - width)
                             y: menuBtn.height + Math.round((headerBar.height - menuBtn.height) / 2) + 6
                             closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                            // What an entry opens waits for the menu to close: a closing
+                            // menu takes the keyboard back, and Esc would go nowhere.
+                            property var openNext: null
+                            onClosed: {
+                                const next = openNext
+                                openNext = null
+                                if (next)
+                                    next()
+                            }
 
                             background: Rectangle {
                                 implicitWidth: 230
@@ -1119,7 +1131,7 @@ ApplicationWindow {
                                 enabled: !win.needsSetup
                                 text: qsTr("Settings")
                                 shortcutText: "Ctrl+,"
-                                onTriggered: Qt.callLater(settingsPopup.open)
+                                onTriggered: appMenu.openNext = () => settingsPopup.open()
                             }
 
                             EchoMenuItem {
@@ -1129,7 +1141,7 @@ ApplicationWindow {
                                 LayoutMirroring.childrenInherit: true
                                 text: qsTr("Keyboard shortcuts")
                                 shortcutText: "?"
-                                onTriggered: Qt.callLater(shortcutsDialog.open)
+                                onTriggered: appMenu.openNext = () => shortcutsDialog.open()
                             }
 
                             MenuSeparator {

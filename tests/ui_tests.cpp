@@ -1560,6 +1560,11 @@ private slots:
                  "Settings popup flickered/reopened after clicking menuButton");
         // The same click opened the menu.
         QTRY_VERIFY(appMenu->property("opened").toBool());
+        // And the menu has the keyboard: Esc closes it.
+        QTest::qWait(400);
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY2(!appMenu->property("visible").toBool(), "Esc didn't close the menu opened over Settings");
+        QVERIFY(!popup->property("visible").toBool());
     }
 
     void settingsEscapeClosesOnlySettings() {
@@ -1611,6 +1616,32 @@ private slots:
             QVERIFY2(!popup->property("visible").toBool(), name);
             QTest::keyClick(w.window, Qt::Key_Escape);
             QTRY_VERIFY(!other->property("visible").toBool());
+        }
+    }
+
+    // Opened from the menu, the closing menu mustn't keep the keyboard: Esc closes.
+    void escapeClosesWhatTheMenuOpened() {
+        Window w("normal");
+        QVERIFY(w.window);
+        auto *menuBtn = qobject_cast<QQuickItem *>(w.object("menuButton"));
+        auto *appMenu = w.object("appMenu");
+        QVERIFY(menuBtn && appMenu);
+        const std::pair<const char *, const char *> entries[] = {{"menuSettings", "settings"}, {"menuShortcuts", "shortcuts"}};
+        for (const auto &[entryName, name] : entries) {
+            auto *entry = qobject_cast<QQuickItem *>(w.object(entryName));
+            auto *opened = w.object(name);
+            QVERIFY(entry && opened);
+            QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                              menuBtn->mapToScene(QPointF(menuBtn->width() / 2, menuBtn->height() / 2)).toPoint());
+            QTRY_VERIFY(appMenu->property("opened").toBool());
+            QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                              entry->mapToScene(QPointF(entry->width() / 2, entry->height() / 2)).toPoint());
+            QTRY_VERIFY(opened->property("opened").toBool());
+            // Past the menu's closing animation.
+            QTRY_VERIFY(!appMenu->property("visible").toBool());
+            QTest::qWait(100);
+            QTest::keyClick(w.window, Qt::Key_Escape);
+            QTRY_VERIFY2(!opened->property("visible").toBool(), name);
         }
     }
 
