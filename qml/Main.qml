@@ -215,6 +215,9 @@ ApplicationWindow {
         win.inspectorOpen = opening
     }
 
+    // Quit dialog and engine-stop wiring lands on top of this stub.
+    function quitEcho() {}
+
     function showToast(ok, message) {
         if (!message || String(message).length === 0)
             return
@@ -467,10 +470,14 @@ ApplicationWindow {
         parent: win.contentItem
         padding: 14
         width: Math.min(380, win.width - 32)
-        height: Math.min(settingsFlick.implicitHeight + 28, Math.max(180, win.height - 80))
-        x: Math.max(12, Math.min(parent.width - width - 12,
-                                 (win.width - Math.min(win.width, win.contentMaxWidth)) / 2 + win.gutter))
-        y: Math.max(12, parent.height - height - 44)
+        y: headerBar.height + 6
+        height: Math.min(settingsFlick.implicitHeight + 28, Math.max(180, parent.height - y - 16))
+        x: {
+            const contentLeft = (win.width - Math.min(win.width, win.contentMaxWidth)) / 2 + win.gutter
+            const contentRight = win.width - contentLeft
+            const desired = win.rightToLeft ? contentLeft : (contentRight - width)
+            return Math.max(12, Math.min(parent.width - width - 12, desired))
+        }
         focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
         background: Rectangle {
@@ -695,6 +702,7 @@ ApplicationWindow {
 
             // Zone 1: Unified Quiet Header (single continuous Theme.background canvas)
             Item {
+                id: headerBar
                 z: 2
                 Layout.fillWidth: true
                 implicitHeight: Math.max(48, toolbarRow.implicitHeight + 16)
@@ -1003,6 +1011,88 @@ ApplicationWindow {
                             color: Qt.alpha(Theme.accent, 0.12)
                             border.color: Theme.accent
                             border.width: 1
+                        }
+                    }
+
+                    // Application menu
+                    EchoIconButton {
+                        id: menuBtn
+                        objectName: "menuButton"
+                        iconName: "menu"
+                        tip: qsTr("Menu")
+                        checked: appMenu.opened
+                        onClicked: {
+                            if (appMenu.opened)
+                                appMenu.close()
+                            else
+                                appMenu.open()
+                        }
+
+                        Menu {
+                            id: appMenu
+                            objectName: "appMenu"
+                            Binding on enter { when: Theme.reducedMotion; value: null }
+                            Binding on exit { when: Theme.reducedMotion; value: null }
+                            implicitWidth: 230
+                            topPadding: 4
+                            bottomPadding: 4
+                            leftPadding: 0
+                            rightPadding: 0
+                            x: win.rightToLeft ? 0 : (menuBtn.width - width)
+                            y: menuBtn.height + Math.round((headerBar.height - menuBtn.height) / 2) + 6
+                            closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+
+                            background: Rectangle {
+                                implicitWidth: 230
+                                color: win.surfaceColor
+                                border.color: win.borderColor
+                                border.width: 1
+                                radius: Math.min(8, Theme.radius)
+                            }
+
+                            EchoMenuItem {
+                                id: menuSettings
+                                objectName: "menuSettings"
+                                LayoutMirroring.enabled: win.rightToLeft
+                                LayoutMirroring.childrenInherit: true
+                                enabled: !win.needsSetup
+                                text: qsTr("Settings")
+                                shortcutText: "Ctrl+,"
+                                onTriggered: Qt.callLater(settingsPopup.open)
+                            }
+
+                            EchoMenuItem {
+                                id: menuShortcuts
+                                objectName: "menuShortcuts"
+                                LayoutMirroring.enabled: win.rightToLeft
+                                LayoutMirroring.childrenInherit: true
+                                text: qsTr("Keyboard shortcuts")
+                                shortcutText: "?"
+                                onTriggered: Qt.callLater(shortcutsDialog.open)
+                            }
+
+                            MenuSeparator {
+                                padding: 0
+                                topPadding: 4
+                                bottomPadding: 4
+                                leftPadding: 10
+                                rightPadding: 10
+                                contentItem: Rectangle {
+                                    implicitWidth: 1
+                                    implicitHeight: 1
+                                    color: win.borderColor
+                                }
+                            }
+
+                            EchoMenuItem {
+                                id: menuQuit
+                                objectName: "menuQuit"
+                                LayoutMirroring.enabled: win.rightToLeft
+                                LayoutMirroring.childrenInherit: true
+                                text: qsTr("Quit")
+                                shortcutText: "Ctrl+Q"
+                                onTriggered: win.quitEcho()
+                            }
                         }
                     }
                 }
@@ -1912,22 +2002,6 @@ ApplicationWindow {
                                 }
                             }
                         }
-                    }
-
-                    EchoButton {
-                        id: settingsBtn
-                        objectName: "settingsButton"
-                        implicitHeight: Math.max(28, Theme.textSize + 12)
-                        leftPadding: 8
-                        rightPadding: 8
-                        bordered: true
-                        fontPixelSize: Math.max(10, Theme.textSize - 2)
-                        tint: settingsBtn.hovered || settingsPopup.visible ? Theme.foreground : win.mutedColor
-                        // Its word doesn't fit beside the rest in a narrow window.
-                        text: qsTr("Settings")
-                        iconName: win.tight ? "settings" : ""
-                        Accessible.name: qsTr("Settings")
-                        onClicked: settingsPopup.visible ? settingsPopup.close() : settingsPopup.open()
                     }
 
                     // Takes the room that's left, and gives way first.

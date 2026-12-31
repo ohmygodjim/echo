@@ -72,6 +72,7 @@ Dialog {
                     "Ctrl+M", qsTr("Move to Movies"),
                     "Delete", qsTr("Remove…"),
                     "Esc", qsTr("Close or clear"),
+                    "Ctrl+,", qsTr("Settings"),
                     "?", qsTr("Show these shortcuts"),
                     "Ctrl+Q", qsTr("Quit")
                 ]

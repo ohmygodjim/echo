@@ -25,7 +25,8 @@ ToolButton {
     background: Rectangle {
         radius: Math.min(4, Theme.radius)
         color: control.down ? Qt.alpha(Theme.foreground, 0.16)
-                            : (control.hovered ? Qt.alpha(Theme.foreground, 0.09) : "transparent")
+                            : (control.checked ? Qt.alpha(Theme.foreground, 0.12)
+                                               : (control.hovered ? Qt.alpha(Theme.foreground, 0.09) : "transparent"))
 
         FocusRing { visible: control.visualFocus }
     }

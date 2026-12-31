@@ -592,7 +592,8 @@ private slots:
         QTRY_COMPARE(w.window->contentItem()->width(), qreal(w.window->minimumWidth()));
         QTest::qWait(200);
         shot(w, QString("footer-%1-%2").arg(language).arg(textSize));
-        for (const char *name : {"slow", "updatesButton", "settingsButton"}) {
+        QVERIFY(!w.find("settingsButton"));
+        for (const char *name : {"slow", "updatesButton", "menuButton"}) {
             QQuickItem *button = w.find(name);
             QVERIFY2(button && button->isVisible(), name);
             const QRectF at = button->mapRectToScene(QRectF(0, 0, button->width(), button->height()));
@@ -998,7 +999,21 @@ private slots:
         Window w("normal");
         QVERIFY(w.window);
         QVERIFY(w.fake->movies.autoRename());
-        w.click(w.find("settingsButton"));
+        w.click(w.find("menuButton"));
+        QObject *appMenu = w.object("appMenu");
+        QVERIFY(appMenu);
+        QTRY_VERIFY(appMenu->property("opened").toBool());
+        QVERIFY(w.object("menuSettings"));
+        QVERIFY(w.object("menuShortcuts"));
+        QVERIFY(w.object("menuQuit"));
+        QTest::qWait(200);
+        shot(w, "menu");
+        w.click(qobject_cast<QQuickItem *>(w.object("menuSettings")));
+        QObject *settings = w.object("settings");
+        QVERIFY(settings);
+        QTRY_VERIFY(settings->property("opened").toBool());
+        QVERIFY2(settings->property("y").toReal() < w.window->height() / 2.0,
+                 qPrintable(QString("settings y=%1").arg(settings->property("y").toReal())));
         QObject *toggle = w.object("autoRename");
         QVERIFY(toggle);
         QTRY_VERIFY(toggle->property("visible").toBool());
@@ -1008,6 +1023,20 @@ private slots:
         auto *item = qobject_cast<QQuickItem *>(toggle);
         w.click(item);
         QTRY_VERIFY(!w.fake->movies.autoRename());
+        QCOMPARE(w.warnings, QStringList());
+    }
+
+    void menuShortcutsOpensShortcutsDialog() {
+        Window w("normal");
+        QVERIFY(w.window);
+        w.click(w.find("menuButton"));
+        QObject *appMenu = w.object("appMenu");
+        QVERIFY(appMenu);
+        QTRY_VERIFY(appMenu->property("opened").toBool());
+        w.click(qobject_cast<QQuickItem *>(w.object("menuShortcuts")));
+        QObject *shortcuts = w.object("shortcuts");
+        QVERIFY(shortcuts);
+        QTRY_VERIFY(shortcuts->property("opened").toBool());
         QCOMPARE(w.warnings, QStringList());
     }
 
@@ -1212,7 +1241,7 @@ private slots:
 
         const QStringList names = {
             "pause", "play", "folder", "search", "info",
-            "close", "plus", "minus", "chevron", "trash", "settings"
+            "close", "plus", "minus", "chevron", "trash", "settings", "menu"
         };
         auto *img = icon->findChild<QQuickItem *>();
         QVERIFY(img);
