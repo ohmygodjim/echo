@@ -27,7 +27,7 @@ later launches; set `ECHO_APP_SERVICE=echotorrent.App.Dev` to run beside it.
 | Delete | Remove |
 | Esc | Close or clear |
 | ? | Show the shortcuts |
-| Ctrl+Q | Quit |
+| Ctrl+Q | Quit and stop downloads (closing the window keeps them going) |
 
 `bin/test` runs a throwaway copy of the built engine on 127.0.0.1. C++ and tests live in `src/` and `tests/`,
 QML in `qml/`; new files in any of them need no change to `CMakeLists.txt` (tests are `tests/*_tests.cpp`).

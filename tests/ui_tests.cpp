@@ -170,6 +170,16 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
 
 Q_IMPORT_QML_PLUGIN(EchoTorrentPlugin)
 
+// A fake whose stop is answered only when the test says so.
+class HeldStop : public FakeBackend {
+public:
+    using FakeBackend::FakeBackend;
+    int asked = 0;
+    void stopEngine() override { ++asked; }
+    void succeed() { FakeBackend::stopEngine(); }
+    void fail() { emit actionFinished("stopEngine", false, "The engine didn't stop"); }
+};
+
 // The real window over the fake engine, failing on any QML warning.
 struct Window {
     QTemporaryDir dir;
@@ -182,11 +192,12 @@ struct Window {
     QStringList warnings;
     QQuickWindow *window = nullptr;
 
-    explicit Window(const QString &scenario, const QString &language = "en", int textSize = 0)
+    explicit Window(const QString &scenario, const QString &language = "en", int textSize = 0,
+                    std::unique_ptr<FakeBackend> own = {})
         : prepared(write(dir.path() + "/language", language.toUtf8() + "\n")
                    && (textSize == 0
                        || write(dir.path() + "/user-shell.toml", "[font]\nbase-size = " + QByteArray::number(textSize) + "\n"))),
-          fake(scenario, false) {
+          fake(scenario, false, std::move(own)) {
         QCoreApplication::installTranslator(&translator);
         Instance<Theme>::ptr = &theme;
         QObject::connect(&engine, &QQmlEngine::warnings, &engine, [this](const QList<QQmlError> &errors) {
@@ -911,6 +922,160 @@ private slots:
         QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
         QTRY_VERIFY(!w.window->isVisible());
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    void quitStopsTheEngineThenCloses() {
+        Window w("normal");
+        QVERIFY(w.window);
+        QSignalSpy actions(&w.fake->engine, &Engine::actionFinished);
+        QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
+        QTRY_VERIFY(!w.window->isVisible());
+        QCOMPARE(actions.size(), 1);
+        QCOMPARE(actions[0][0].toString(), QString("stopEngine"));
+        QCOMPARE(w.fake->engine.state(), Engine::Stopped);
+        QCOMPARE(w.warnings, QStringList());
+    }
+
+    void quitWaitsForTheStopAndAsksOnce() {
+        auto own = std::make_unique<HeldStop>("normal");
+        HeldStop *backend = own.get();
+        Window w("normal", "en", 0, std::move(own));
+        QVERIFY(w.window);
+        w.click(w.find("menuButton"));
+        QTRY_VERIFY(w.object("appMenu")->property("opened").toBool());
+        auto *quit = qobject_cast<QQuickItem *>(w.object("menuQuit"));
+        w.click(quit);
+        w.click(quit);
+        QObject *dialog = w.object("quitDialog");
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("title").toString(), QString::fromUtf8("Stopping…"));
+        QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QVERIFY(QMetaObject::invokeMethod(w.window, "quitEcho"));
+        QTest::qWait(400);
+        shot(w, "quit-stopping");
+        QCOMPARE(backend->asked, 1);
+        QVERIFY(w.window->isVisible());
+        QVERIFY(dialog->property("opened").toBool());
+        backend->succeed();
+        QTRY_VERIFY(!w.window->isVisible());
+        QCOMPARE(w.warnings, QStringList());
+    }
+
+    void aFailedQuitCanBeTriedAgainOrForced() {
+        auto own = std::make_unique<HeldStop>("normal");
+        HeldStop *backend = own.get();
+        Window w("normal", "en", 0, std::move(own));
+        QVERIFY(w.window);
+        QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
+        backend->fail();
+        QObject *dialog = w.object("quitDialog");
+        QTRY_VERIFY(dialog->property("opened").toBool() && dialog->property("failed").toBool());
+        QVERIFY(w.window->isVisible());
+        auto *retry = qobject_cast<QQuickItem *>(w.object("quitRetry"));
+        QVERIFY(retry);
+        QTRY_VERIFY(retry->isVisible() && retry->width() > 0);
+        QTest::qWait(400);
+        shot(w, "quit-failed");
+        w.click(retry);
+        QTRY_COMPARE(backend->asked, 2);
+        QVERIFY(!dialog->property("failed").toBool());
+        QVERIFY(w.window->isVisible());
+        backend->fail();
+        QTRY_VERIFY(dialog->property("failed").toBool());
+        QTest::qWait(100);
+        w.click(qobject_cast<QQuickItem *>(w.object("quitAnyway")));
+        QTRY_VERIFY(!w.window->isVisible());
+        QCOMPARE(backend->asked, 2);
+        // Shown again while a move keeps the app alive, it is not still quitting.
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(w.warnings, QStringList());
+    }
+
+    void quitClosesOnAStoppedEngine() {
+        Window w("engine-stopped");
+        QVERIFY(w.window);
+        QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
+        QTRY_VERIFY(!w.window->isVisible());
+        QCOMPARE(w.warnings, QStringList());
+    }
+
+    // "Stopped" before anything has been looked at says nothing.
+    void quitDoesNotTrustAnUnseenStop() {
+        auto own = std::make_unique<HeldStop>("normal");
+        HeldStop *backend = own.get();
+        Window w("normal", "en", 0, std::move(own));
+        QVERIFY(w.window);
+        emit backend->engineChanged(EngineStatus{});
+        QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
+        backend->fail();
+        QTRY_VERIFY(w.object("quitDialog")->property("failed").toBool());
+        QVERIFY(w.window->isVisible());
+        QCOMPARE(w.warnings, QStringList());
+    }
+
+    void quitJustClosesDuringSetup() {
+        auto own = std::make_unique<HeldStop>("first-run-one");
+        HeldStop *backend = own.get();
+        Window w("first-run-one", "en", 0, std::move(own));
+        QVERIFY(w.window);
+        QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
+        QTRY_VERIFY(!w.window->isVisible());
+        QCOMPARE(backend->asked, 0);
+        QCOMPARE(w.warnings, QStringList());
+    }
+
+    void quitIsOffWhileFilesMove() {
+        auto own = std::make_unique<HeldStop>("normal");
+        HeldStop *backend = own.get();
+        Window w("normal", "en", 0, std::move(own));
+        QVERIFY(w.window);
+        const QString hash = w.fake.hashIn("seeding");
+        w.fake->movies.move(hash, "A Film (2020)");
+        QVERIFY(!w.fake->movies.movingHash().isEmpty());
+        // The key first: the move takes only half a second.
+        QTest::keyClick(w.window, Qt::Key_Q, Qt::ControlModifier);
+        QCOMPARE(w.window->property("toastMessage").toString(), QString("Can't quit: moving files"));
+        w.click(w.find("menuButton"));
+        QTRY_VERIFY(w.object("appMenu")->property("opened").toBool());
+        QObject *quit = w.object("menuQuit");
+        QVERIFY(!quit->property("enabled").toBool());
+        QCOMPARE(quit->property("text").toString(), QString("Can't quit: moving files"));
+        QTest::qWait(150);
+        shot(w, "quit-disabled");
+        QCOMPARE(backend->asked, 0);
+        QVERIFY(w.window->isVisible());
+        QTRY_VERIFY(w.fake->movies.movingHash().isEmpty());
+        QVERIFY(quit->property("enabled").toBool());
+        QCOMPARE(w.warnings, QStringList());
+    }
+
+    void quitSaysWhenItStopsDownloads() {
+        Window w("normal");
+        QVERIFY(w.window);
+        QObject *quit = w.object("menuQuit");
+        QTRY_COMPARE(quit->property("text").toString(), QString("Quit and stop downloads"));
+        w.click(w.find("menuButton"));
+        QTRY_VERIFY(w.object("appMenu")->property("opened").toBool());
+        QTest::qWait(200);
+        shot(w, "quit-menu-transferring");
+        w.fake->engine.pauseAll();
+        QTRY_COMPARE(quit->property("text").toString(), QString("Quit"));
+        w.fake->engine.resumeAll();
+        QTRY_COMPARE(quit->property("text").toString(), QString("Quit and stop downloads"));
+        QCOMPARE(w.warnings, QStringList());
+    }
+
+    void closingTheWindowLeavesTheEngineRunning() {
+        auto own = std::make_unique<HeldStop>("normal");
+        HeldStop *backend = own.get();
+        Window w("normal", "en", 0, std::move(own));
+        QVERIFY(w.window);
+        w.window->close();
+        QTRY_VERIFY(!w.window->isVisible());
+        QCOMPARE(backend->asked, 0);
+        QCOMPARE(w.fake->engine.state(), Engine::Ready);
+        QCOMPARE(w.warnings, QStringList());
     }
 
     void stopsAnExposedEngineInOneClick() {

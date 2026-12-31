@@ -20,8 +20,9 @@ struct Fake {
     FakeBackend *backend;
     std::unique_ptr<Session> session;
 
-    explicit Fake(const QString &scenario = "normal", bool start = true) {
-        auto owned = std::make_unique<FakeBackend>(scenario);
+    // own: a test's subclass of the fake, instead of a plain one.
+    explicit Fake(const QString &scenario = "normal", bool start = true, std::unique_ptr<FakeBackend> own = {}) {
+        auto owned = own ? std::move(own) : std::make_unique<FakeBackend>(scenario);
         backend = owned.get();
         session = std::make_unique<Session>(std::move(owned));
         if (start)

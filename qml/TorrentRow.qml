@@ -379,7 +379,7 @@ Item {
                     bottomInset: 0
                     leftInset: 0
                     rightInset: 0
-                    visible: row.filmsEnabled && row.model.finished && row.model.video && !row.model.filed && Engine.driveMounted
+                    visible: Boolean(row.filmsEnabled && row.model.finished && row.model.video && !row.model.filed && Engine.driveMounted)
                     implicitHeight: Math.max(28, Theme.textSize + 14)
                     implicitWidth: moveChipRow.implicitWidth + 16
                     padding: 0
@@ -531,7 +531,7 @@ Item {
         }
 
         EchoMenuItem {
-            visible: row.filmsEnabled && row.model.finished && row.model.video && !row.model.filed && Engine.driveMounted
+            visible: Boolean(row.filmsEnabled && row.model.finished && row.model.video && !row.model.filed && Engine.driveMounted)
             text: qsTr("Move and Rename to Movies…")
             onTriggered: row.moveRequested(row.model.hash, row.model.name)
         }

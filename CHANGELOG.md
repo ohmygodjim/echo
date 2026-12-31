@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased
+
+- **Menu and Quit:** a top-right menu holds Settings, Keyboard shortcuts and Quit; Quit (and Ctrl+Q) now stops the engine and its downloads before closing, while closing the window leaves them running.
+
 ## 1.1.1 — 2026-12-31
 
 - **Sizes in status:** `echo-torrent status --json` gives each torrent's

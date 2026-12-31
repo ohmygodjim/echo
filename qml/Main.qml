@@ -215,8 +215,40 @@ ApplicationWindow {
         win.inspectorOpen = opening
     }
 
-    // Quit dialog and engine-stop wiring lands on top of this stub.
-    function quitEcho() {}
+    // "", "stopping" or "failed", while Quit stops the engine.
+    property string quitState: ""
+    property string quitMessage: ""
+    // A stop would cut a move short. Only this window starts one, and there is
+    // one window.
+    readonly property bool moveRunning: Movies.movingHash.length > 0
+    readonly property bool transferring: Engine.state !== Engine.Stopped
+                                         && downloadingNow.count + seedingNow.count > 0
+    readonly property string cantQuitText: qsTr("Can't quit: moving files")
+
+    function quitEcho() {
+        if (win.quitState === "stopping")
+            return
+        if (win.moveRunning) {
+            win.showToast(false, win.cantQuitText)
+            return
+        }
+        if (win.needsSetup && !win.engineRunning) {
+            win.close()
+            return
+        }
+        // Always asked, even of an engine that looks stopped: its unit may be
+        // about to start it again. Stopped is also what shows before any look.
+        win.quitState = "stopping"
+        Engine.stopEngine()
+    }
+
+    function finishQuit() {
+        win.quitState = ""
+        win.close()
+    }
+
+    TorrentFilter { id: downloadingNow; filter: TorrentFilter.Downloading }
+    TorrentFilter { id: seedingNow; filter: TorrentFilter.Seeding }
 
     function showToast(ok, message) {
         if (!message || String(message).length === 0)
@@ -296,6 +328,17 @@ ApplicationWindow {
     Connections {
         target: Engine
         function onActionFinished(action: string, ok: bool, message: string) {
+            if (action === "stopEngine" && win.quitState === "stopping") {
+                // A state with words was seen; a bare "stopped" is only the
+                // default from before the first look.
+                if (ok || (Engine.state === Engine.Stopped && Engine.stateText.length > 0)) {
+                    win.finishQuit()
+                } else {
+                    win.quitMessage = message
+                    win.quitState = "failed"
+                }
+                return
+            }
             // The strip at the top already says what a film was renamed to.
             if (action === "rename" && ok)
                 return
@@ -390,7 +433,7 @@ ApplicationWindow {
     }
 
     // Whatever runs on (a move, a removal) finishes before the app exits.
-    Shortcut { sequence: "Ctrl+Q"; onActivated: win.close() }
+    Shortcut { sequence: "Ctrl+Q"; onActivated: win.quitEcho() }
     Shortcut {
         sequences: [StandardKey.Preferences, "Ctrl+,"]
         enabled: !Setup.needsSetup && !settingsPopup.visible
@@ -400,6 +443,19 @@ ApplicationWindow {
         sequences: ["?", "Shift+?"]
         enabled: !win.textInputFocused
         onActivated: shortcutsDialog.open()
+    }
+
+    QuitDialog {
+        objectName: "quitDialog"
+        visible: win.quitState !== ""
+        failed: win.quitState === "failed"
+        message: win.quitMessage
+        rightToLeft: win.rightToLeft
+        surfaceColor: Theme.background
+        borderColor: win.borderColor
+        mutedColor: win.mutedColor
+        onRetry: win.quitEcho()
+        onCloseAnyway: win.finishQuit()
     }
 
     ShortcutsDialog {
@@ -1033,7 +1089,8 @@ ApplicationWindow {
                             objectName: "appMenu"
                             Binding on enter { when: Theme.reducedMotion; value: null }
                             Binding on exit { when: Theme.reducedMotion; value: null }
-                            implicitWidth: 230
+                            // Wide enough for the longest Quit label.
+                            implicitWidth: Math.max(230, menuQuit.implicitContentWidth + 24)
                             topPadding: 4
                             bottomPadding: 4
                             leftPadding: 0
@@ -1089,7 +1146,9 @@ ApplicationWindow {
                                 objectName: "menuQuit"
                                 LayoutMirroring.enabled: win.rightToLeft
                                 LayoutMirroring.childrenInherit: true
-                                text: qsTr("Quit")
+                                enabled: !win.moveRunning
+                                text: win.moveRunning ? win.cantQuitText
+                                      : win.transferring ? qsTr("Quit and stop downloads") : qsTr("Quit")
                                 shortcutText: "Ctrl+Q"
                                 onTriggered: win.quitEcho()
                             }

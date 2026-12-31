@@ -120,6 +120,8 @@ void RpcBackend::finish(const QString &action, bool ok, const QString &message) 
     if (action == "startEngine" && std::exchange(m_applyWaits, false))
         emit applyFinished(ok, message);
     emit actionFinished(action, ok, message);
+    if (action == "stopEngine")
+        m_stopping.reset();
     refresh();
 }
 
@@ -1276,6 +1278,9 @@ void RpcBackend::startedEngine(int attempts) {
 // Asked politely; a daemon that doesn't answer is told to quit. Only ever
 // Echo's own: the one serving its engine directory.
 void RpcBackend::stopEngine() {
+    // A window closed meanwhile must not end the app before the stop is sent.
+    if (!m_stopping)
+        m_stopping = std::make_unique<QEventLoopLocker>();
     withSocket([this] {
         rpc("session_close", {}, m_options.actionTimeoutMs, [this](const RpcReply &reply) {
             // The unit would otherwise start it again.

@@ -1290,6 +1290,19 @@ private slots:
         QCOMPARE(daemon.count("session_close"), 1);
     }
 
+    // Quit asks for a stop without knowing whether anything runs.
+    void stoppingAStoppedEngineSucceeds() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkdir("dl");
+        const RpcOptions options = throwawayOptions(dir.path());
+        auto session = connected(options);
+        QCOMPARE(session->engine.state(), Engine::Stopped);
+        Spy spy(*session);
+        session->engine.stopEngine();
+        QTRY_COMPARE_WITH_TIMEOUT(spy.actions.size(), 1, 10000);
+        QVERIFY2(spy.ok(), qPrintable(spy.message()));
+    }
+
     // Only the helper is run, and only when asked.
     // Starting anything needs the engine seen to be tied, or, with no socket to
     // see, tied by its own settings. Stopping never needs anything.

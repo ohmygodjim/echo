@@ -404,4 +404,5 @@ private:
     QString m_lostUuid;
     // Closing the window mustn't leave one of those half done.
     std::unique_ptr<QEventLoopLocker> m_stayOpen;
+    std::unique_ptr<QEventLoopLocker> m_stopping; // while the engine is stopped
 };
