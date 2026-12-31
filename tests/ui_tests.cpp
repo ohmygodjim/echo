@@ -1521,7 +1521,8 @@ private slots:
         QTRY_VERIFY(popup->property("opened").toBool());
 
         auto *sw = popup->property("contentItem").value<QQuickItem *>()->findChild<QQuickItem *>("autoRename");
-        if (sw && sw->isVisible()) {
+        QVERIFY(sw && sw->isVisible());
+        {
             const bool before = sw->property("checked").toBool();
             QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
                               sw->mapToScene(QPointF(sw->width() / 2, sw->height() / 2)).toPoint());
@@ -1557,9 +1558,8 @@ private slots:
         QTest::qWait(100);
         QVERIFY2(!popup->property("visible").toBool(),
                  "Settings popup flickered/reopened after clicking menuButton");
-        qInfo() << "After clicking menuButton with Settings open: appMenu.visible ="
-                << appMenu->property("visible").toBool()
-                << "appMenu.opened =" << appMenu->property("opened").toBool();
+        // The same click opened the menu.
+        QTRY_VERIFY(appMenu->property("opened").toBool());
     }
 
     void settingsEscapeClosesOnlySettings() {
@@ -1593,6 +1593,44 @@ private slots:
         QTest::keyClick(w.window, Qt::Key_Comma, Qt::ControlModifier);
         QTRY_VERIFY2(!popup->property("visible").toBool(),
                      "Ctrl+, did not close Settings popup");
+    }
+
+    // Ctrl+, mustn't put Settings on top of a dialog or another popup.
+    void settingsShortcutStaysUnderDialogs() {
+        Window w("normal");
+        QVERIFY(w.window);
+        auto *popup = w.object("settings");
+        QVERIFY(popup);
+        for (const char *name : {"shortcuts", "addDialog", "updatesPopover", "appMenu"}) {
+            auto *other = w.object(name);
+            QVERIFY(other);
+            QVERIFY(QMetaObject::invokeMethod(other, "open"));
+            QTRY_VERIFY(other->property("opened").toBool());
+            QTest::keyClick(w.window, Qt::Key_Comma, Qt::ControlModifier);
+            QTest::qWait(100);
+            QVERIFY2(!popup->property("visible").toBool(), name);
+            QTest::keyClick(w.window, Qt::Key_Escape);
+            QTRY_VERIFY(!other->property("visible").toBool());
+        }
+    }
+
+    // Keyboard shortcuts, the menu's other window, closes with the mouse too.
+    void shortcutsDialogClosesOnOutsideClick() {
+        Window w("normal");
+        QVERIFY(w.window);
+        auto *menuBtn = qobject_cast<QQuickItem *>(w.object("menuButton"));
+        auto *entry = qobject_cast<QQuickItem *>(w.object("menuShortcuts"));
+        auto *appMenu = w.object("appMenu");
+        auto *dialog = w.object("shortcuts");
+        QVERIFY(menuBtn && entry && appMenu && dialog);
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                          menuBtn->mapToScene(QPointF(menuBtn->width() / 2, menuBtn->height() / 2)).toPoint());
+        QTRY_VERIFY(appMenu->property("opened").toBool());
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                          entry->mapToScene(QPointF(entry->width() / 2, entry->height() / 2)).toPoint());
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier, QPoint(24, 120));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
     }
 
     void settingsDisabledDuringFirstRun() {

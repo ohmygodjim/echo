@@ -432,11 +432,11 @@ ApplicationWindow {
 
     // Whatever runs on (a move, a removal) finishes before the app exits.
     Shortcut { sequence: "Ctrl+Q"; onActivated: win.quitEcho() }
+    // Opens Settings. An open dialog or popup blocks this, so closing is inside Settings.
     Shortcut {
         sequences: [StandardKey.Preferences, "Ctrl+,"]
-        context: Qt.ApplicationShortcut
-        enabled: !Setup.needsSetup && win.quitState === ""
-        onActivated: settingsPopup.visible ? settingsPopup.close() : settingsPopup.open()
+        enabled: !Setup.needsSetup && !settingsPopup.visible
+        onActivated: settingsPopup.open()
     }
     Shortcut {
         sequences: ["?", "Shift+?"]
@@ -564,6 +564,12 @@ ApplicationWindow {
                 id: settingsCol
                 width: settingsFlick.width
                 spacing: 12
+
+                Shortcut {
+                    enabled: settingsPopup.visible
+                    sequences: [StandardKey.Preferences, "Ctrl+,"]
+                    onActivated: settingsPopup.close()
+                }
 
                 // Folders & Films section
                 ColumnLayout {
