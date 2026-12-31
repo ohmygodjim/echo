@@ -16,7 +16,6 @@ Dialog {
 
     property bool rightToLeft: false
     property bool failed: false
-    property string message: ""
     property color surfaceColor: Theme.background
     property color borderColor: ColorUtil.hairline(Theme.foreground, Theme.light)
     property color mutedColor: ColorUtil.mutedOn(Theme.foreground, root.surfaceColor, 4.6)
@@ -66,7 +65,8 @@ Dialog {
         Label {
             objectName: "quitMessage"
             Layout.fillWidth: true
-            text: root.failed ? root.message : qsTr("Echo closes once the engine has stopped.")
+            text: root.failed ? qsTr("It didn't finish stopping in time.")
+                              : qsTr("Echo closes once the engine has stopped.")
             color: root.mutedColor
             wrapMode: Text.Wrap
             textFormat: Text.PlainText

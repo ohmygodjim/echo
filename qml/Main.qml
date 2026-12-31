@@ -217,7 +217,6 @@ ApplicationWindow {
 
     // "", "stopping" or "failed", while Quit stops the engine.
     property string quitState: ""
-    property string quitMessage: ""
     // A stop would cut a move short. Only this window starts one, and there is
     // one window.
     readonly property bool moveRunning: Movies.movingHash.length > 0
@@ -334,7 +333,6 @@ ApplicationWindow {
                 if (ok || (Engine.state === Engine.Stopped && Engine.stateText.length > 0)) {
                     win.finishQuit()
                 } else {
-                    win.quitMessage = message
                     win.quitState = "failed"
                 }
                 return
@@ -449,7 +447,6 @@ ApplicationWindow {
         objectName: "quitDialog"
         visible: win.quitState !== ""
         failed: win.quitState === "failed"
-        message: win.quitMessage
         rightToLeft: win.rightToLeft
         surfaceColor: Theme.background
         borderColor: win.borderColor

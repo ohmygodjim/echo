@@ -1,7 +1,7 @@
 # Maintainer: ohmygodjim
 
 pkgname=echo-torrent
-pkgver=1.1.1
+pkgver=1.2.0
 pkgrel=1
 pkgdesc='Torrent app and bar widget with its own Transmission engine, locked to your VPN'
 arch=('x86_64')

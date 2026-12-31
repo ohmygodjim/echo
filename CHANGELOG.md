@@ -1,8 +1,11 @@
 # Changes
 
-## Unreleased
+## 1.2.0 — 2026-12-31
 
-- **Menu and Quit:** a top-right menu holds Settings, Keyboard shortcuts and Quit; Quit (and Ctrl+Q) now stops the engine and its downloads before closing, while closing the window leaves them running.
+- **Menu:** A button at the top right holds Settings, Keyboard shortcuts and
+  Quit. Settings is no longer at the bottom of the window.
+- **Quit:** Quit and Ctrl+Q now stop the engine and its downloads, then close
+  Echo. Closing the window still leaves downloads running.
 
 ## 1.1.1 — 2026-12-31
 

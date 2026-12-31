@@ -976,6 +976,7 @@ private slots:
         QVERIFY(retry);
         QTRY_VERIFY(retry->isVisible() && retry->width() > 0);
         QTest::qWait(400);
+        QCOMPARE(w.object("quitMessage")->property("text").toString(), QString("It didn't finish stopping in time."));
         shot(w, "quit-failed");
         w.click(retry);
         QTRY_COMPARE(backend->asked, 2);

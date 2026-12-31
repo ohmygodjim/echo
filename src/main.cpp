@@ -29,7 +29,7 @@ namespace {
 
 void describe(QCoreApplication &app) {
     app.setApplicationName("echo-torrent");
-    app.setApplicationVersion("1.1.1");
+    app.setApplicationVersion("1.2.0");
 }
 
 // Hidden, minimised, or no longer drawn by the compositor.

@@ -2173,7 +2173,7 @@ int Update::finish(const Update::Options &options, QTextStream &out, QTextStream
 int runUpdateCommand(int argc, char *argv[]) {
     QCoreApplication app(argc, argv);
     app.setApplicationName("echo-torrent");
-    app.setApplicationVersion("1.1.1"); // main.cpp's describe()
+    app.setApplicationVersion("1.2.0"); // main.cpp's describe()
     Translator translator;
     app.installTranslator(&translator);
     QStringList arguments = app.arguments().mid(1);
