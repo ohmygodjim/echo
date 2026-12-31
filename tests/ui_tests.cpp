@@ -1440,6 +1440,281 @@ private slots:
         const QSize sz = img->property("sourceSize").toSize();
         QVERIFY(sz.width() >= 16 && sz.height() >= 16);
     }
+
+    void settingsClosesOnOutsideClick() {
+        Window w("normal");
+        QVERIFY(w.window);
+        auto *menuBtn = qobject_cast<QQuickItem *>(w.object("menuButton"));
+        auto *menuSettings = qobject_cast<QQuickItem *>(w.object("menuSettings"));
+        auto *popup = w.object("settings");
+        auto *updatesBtn = qobject_cast<QQuickItem *>(w.object("updatesButton"));
+        auto *updatesPopover = w.object("updatesPopover");
+        auto *slowBtn = qobject_cast<QQuickItem *>(w.object("slow"));
+        QVERIFY(menuBtn && menuSettings && popup && updatesBtn && updatesPopover && slowBtn);
+
+        const QPoint slowCenter = slowBtn->mapToScene(QPointF(slowBtn->width() / 2, slowBtn->height() / 2)).toPoint();
+
+        // Compare click-through behavior on UpdatesPopover first.
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                          updatesBtn->mapToScene(QPointF(updatesBtn->width() / 2, updatesBtn->height() / 2)).toPoint());
+        QTRY_VERIFY(updatesPopover->property("opened").toBool());
+        const bool altBeforeUpdates = w.fake->engine.altSpeed();
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier, slowCenter);
+        QTRY_VERIFY(!updatesPopover->property("visible").toBool());
+        QTest::qWait(50);
+        const bool altToggledByUpdates = (w.fake->engine.altSpeed() != altBeforeUpdates);
+        qInfo() << "UpdatesPopover outside click on slowBtn toggled altSpeed =" << altToggledByUpdates;
+
+        // Reset altSpeed if it changed.
+        if (w.fake->engine.altSpeed() != altBeforeUpdates)
+            w.fake->engine.setAltSpeed(altBeforeUpdates);
+
+        // Now test Settings opened via menuButton -> menuSettings.
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                          menuBtn->mapToScene(QPointF(menuBtn->width() / 2, menuBtn->height() / 2)).toPoint());
+        auto *appMenu = w.object("appMenu");
+        QVERIFY(appMenu);
+        QTRY_VERIFY(appMenu->property("opened").toBool());
+
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                          menuSettings->mapToScene(QPointF(menuSettings->width() / 2, menuSettings->height() / 2)).toPoint());
+        QTRY_VERIFY(popup->property("opened").toBool());
+
+        const bool altBeforeSettings = w.fake->engine.altSpeed();
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier, slowCenter);
+        QTRY_VERIFY2(!popup->property("visible").toBool(),
+                     "Clicking outside Settings popup did not close it");
+        QTest::qWait(50);
+        const bool altToggledBySettings = (w.fake->engine.altSpeed() != altBeforeSettings);
+        qInfo() << "settingsPopup outside click on slowBtn toggled altSpeed =" << altToggledBySettings;
+        QCOMPARE(altToggledBySettings, altToggledByUpdates);
+
+        // Also verify clicking empty/non-button area closes Settings cleanly.
+        QTest::keyClick(w.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier, QPoint(24, 120));
+        QTRY_VERIFY(!popup->property("visible").toBool());
+    }
+
+    void updatesPopoverClosesOnOutsideClick() {
+        Window w("normal");
+        QVERIFY(w.window);
+        auto *btn = qobject_cast<QQuickItem *>(w.object("updatesButton"));
+        auto *popup = w.object("updatesPopover");
+        QVERIFY(btn && popup);
+
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                          btn->mapToScene(QPointF(btn->width() / 2, btn->height() / 2)).toPoint());
+        QTRY_VERIFY(popup->property("opened").toBool());
+
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier, QPoint(24, 120));
+        QTRY_VERIFY2(!popup->property("visible").toBool(),
+                     "Clicking outside UpdatesPopover did not close it");
+    }
+
+    void settingsStaysOpenOnInsideClick() {
+        Window w("normal");
+        QVERIFY(w.window);
+        auto *popup = w.object("settings");
+        QVERIFY(popup);
+        QTest::keyClick(w.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(popup->property("opened").toBool());
+
+        auto *sw = popup->property("contentItem").value<QQuickItem *>()->findChild<QQuickItem *>("autoRename");
+        if (sw && sw->isVisible()) {
+            const bool before = sw->property("checked").toBool();
+            QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                              sw->mapToScene(QPointF(sw->width() / 2, sw->height() / 2)).toPoint());
+            QTRY_COMPARE(sw->property("checked").toBool(), !before);
+            QVERIFY2(popup->property("visible").toBool(),
+                     "Clicking autoRename switch inside Settings unexpectedly closed it");
+        }
+
+        // Also click inside the popup frame padding/whitespace.
+        auto *frame = popup->property("contentItem").value<QQuickItem *>()->parentItem();
+        QVERIFY(frame);
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                          frame->mapToScene(QPointF(10, 10)).toPoint());
+        QVERIFY2(popup->property("visible").toBool(),
+                 "Clicking inside Settings popup unexpectedly closed it");
+    }
+
+    void settingsClickMenuButtonBehavior() {
+        Window w("normal");
+        QVERIFY(w.window);
+        auto *menuBtn = qobject_cast<QQuickItem *>(w.object("menuButton"));
+        auto *popup = w.object("settings");
+        auto *appMenu = w.object("appMenu");
+        QVERIFY(menuBtn && popup && appMenu);
+
+        QTest::keyClick(w.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(popup->property("opened").toBool());
+
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                          menuBtn->mapToScene(QPointF(menuBtn->width() / 2, menuBtn->height() / 2)).toPoint());
+        QTRY_VERIFY2(!popup->property("visible").toBool(),
+                     "Clicking menuButton while Settings is open did not close Settings");
+        QTest::qWait(100);
+        QVERIFY2(!popup->property("visible").toBool(),
+                 "Settings popup flickered/reopened after clicking menuButton");
+        qInfo() << "After clicking menuButton with Settings open: appMenu.visible ="
+                << appMenu->property("visible").toBool()
+                << "appMenu.opened =" << appMenu->property("opened").toBool();
+    }
+
+    void settingsEscapeClosesOnlySettings() {
+        Window w("normal");
+        QVERIFY(w.window);
+        auto *popup = w.object("settings");
+        QVERIFY(popup);
+
+        QTest::keyClick(w.window, Qt::Key_I, Qt::ControlModifier);
+        QTRY_VERIFY(w.window->property("inspectorOpen").toBool());
+
+        QTest::keyClick(w.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(popup->property("opened").toBool());
+
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        QVERIFY2(w.window->property("inspectorOpen").toBool(),
+                 "Escape closed inspector along with Settings popup");
+    }
+
+    void settingsCtrlCommaToggles() {
+        Window w("normal");
+        QVERIFY(w.window);
+        auto *popup = w.object("settings");
+        QVERIFY(popup);
+
+        QTest::keyClick(w.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY2(popup->property("opened").toBool(),
+                     "Ctrl+, did not open Settings popup");
+
+        QTest::keyClick(w.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY2(!popup->property("visible").toBool(),
+                     "Ctrl+, did not close Settings popup");
+    }
+
+    void settingsDisabledDuringFirstRun() {
+        Window w("first-run-one");
+        QVERIFY(w.window);
+        auto *popup = w.object("settings");
+        QVERIFY(popup);
+
+        QTest::keyClick(w.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTest::qWait(100);
+        QVERIFY2(!popup->property("visible").toBool(),
+                 "Ctrl+, opened Settings during first-run setup");
+    }
+
+    void settingsVpnPickerHalfTypedInput() {
+        Window w("vpn-nord");
+        QVERIFY(w.window);
+        auto *popup = w.object("settings");
+        QVERIFY(popup);
+
+        QTest::keyClick(w.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(popup->property("opened").toBool());
+
+        // Find the VpnPicker manual toggle ("Choose another…" or "Enter interface…").
+        auto *content = popup->property("contentItem").value<QQuickItem *>();
+        QVERIFY(content);
+        QQuickItem *manualBtn = nullptr;
+        const std::function<void(QQuickItem *)> findBtn = [&](QQuickItem *node) {
+            if (manualBtn)
+                return;
+            for (QQuickItem *child : node->childItems()) {
+                const QString text = child->property("text").toString();
+                if (child->isVisible()
+                    && (text.contains("Choose another") || text.contains("Enter interface"))) {
+                    manualBtn = child;
+                    return;
+                }
+                findBtn(child);
+            }
+        };
+        findBtn(content);
+        QVERIFY(manualBtn);
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                          manualBtn->mapToScene(QPointF(manualBtn->width() / 2, manualBtn->height() / 2)).toPoint());
+        QVERIFY(popup->property("visible").toBool());
+
+        // Type partial text "wg" into the manual interface TextField.
+        QQuickItem *manualField = nullptr;
+        const std::function<void(QQuickItem *)> findField = [&](QQuickItem *node) {
+            if (manualField)
+                return;
+            for (QQuickItem *child : node->childItems()) {
+                if (child->isVisible()
+                    && (child->property("hint").toString().contains("wg0")
+                        || child->property("placeholderText").toString().contains("wg0"))) {
+                    manualField = child;
+                    return;
+                }
+                findField(child);
+            }
+        };
+        findField(content);
+        QVERIFY(manualField);
+        manualField->forceActiveFocus();
+        QTest::keyClick(w.window, Qt::Key_W);
+        QTest::keyClick(w.window, Qt::Key_G);
+        QTRY_COMPARE(manualField->property("text").toString(), QString("wg"));
+        QVERIFY(popup->property("visible").toBool());
+
+        // Click padding inside settingsPopup: stays open.
+        auto *frame = content->parentItem();
+        QVERIFY(frame);
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                          frame->mapToScene(QPointF(10, 10)).toPoint());
+        QVERIFY(popup->property("visible").toBool());
+
+        // Close via Escape: record manualText and VPN applying/selected state.
+        const bool applyingBefore = w.fake->vpn.property("applying").toBool();
+        QTest::keyClick(w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        const QString textAfterEsc = manualField->property("text").toString();
+        const bool applyingAfterEsc = w.fake->vpn.property("applying").toBool();
+        QCOMPARE(applyingAfterEsc, applyingBefore);
+
+        // Reopen and close via real outside click: must leave identical state.
+        QTest::keyClick(w.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier, QPoint(24, 120));
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        QCOMPARE(manualField->property("text").toString(), textAfterEsc);
+        QCOMPARE(w.fake->vpn.property("applying").toBool(), applyingAfterEsc);
+    }
+
+    void settingsDiskFullBannerRoute() {
+        Window w("normal");
+        QVERIFY(w.window);
+        const int count = w.fake->torrents.count();
+        QVERIFY(count > 0);
+        QList<TorrentData> list;
+        for (int i = 0; i < count; ++i) {
+            TorrentData t;
+            t.hash = w.fake->torrents.row(i).value("hash").toString();
+            t.name = w.fake->torrents.row(i).value("name").toString();
+            if (i == 0) {
+                t.state = TorrentState::Error;
+                t.errorText = w.window->property("diskFullMessage").toString();
+            }
+            list << t;
+        }
+        emit w.fake.backend->torrentsChanged(list);
+        auto *btn = w.find("diskFullSettings");
+        auto *popup = w.object("settings");
+        QVERIFY(btn && popup);
+        QTRY_VERIFY(btn->isVisible());
+
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier,
+                          btn->mapToScene(QPointF(btn->width() / 2, btn->height() / 2)).toPoint());
+        QTRY_VERIFY(popup->property("opened").toBool());
+
+        QTest::mouseClick(w.window, Qt::LeftButton, Qt::NoModifier, QPoint(24, 120));
+        QTRY_VERIFY(!popup->property("visible").toBool());
+    }
 };
 
 QTEST_MAIN(UiTests)

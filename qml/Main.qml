@@ -434,8 +434,9 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Q"; onActivated: win.quitEcho() }
     Shortcut {
         sequences: [StandardKey.Preferences, "Ctrl+,"]
-        enabled: !Setup.needsSetup && !settingsPopup.visible
-        onActivated: settingsPopup.open()
+        context: Qt.ApplicationShortcut
+        enabled: !Setup.needsSetup && win.quitState === ""
+        onActivated: settingsPopup.visible ? settingsPopup.close() : settingsPopup.open()
     }
     Shortcut {
         sequences: ["?", "Shift+?"]
@@ -532,7 +533,7 @@ ApplicationWindow {
             return Math.max(12, Math.min(parent.width - width - 12, desired))
         }
         focus: true
-        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         background: Rectangle {
             color: win.surfaceColor
             border.color: win.borderColor
