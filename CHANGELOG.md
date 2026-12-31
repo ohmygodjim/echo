@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 1.1.1 — 2026-12-31
 
 - **Sizes in status:** `echo-torrent status --json` gives each torrent's
   `sizeBytes` and `doneBytes`.

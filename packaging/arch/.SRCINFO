@@ -1,6 +1,6 @@
 pkgbase = echo-torrent
 	pkgdesc = Torrent app and bar widget with its own Transmission engine, locked to your VPN
-	pkgver = 1.1.0
+	pkgver = 1.1.1
 	pkgrel = 1
 	url = https://github.com/ohmygodjim/echo
 	install = echo-torrent.install
@@ -40,7 +40,7 @@ pkgbase = echo-torrent
 	optdepends = nordvpn-bin: connect NordVPN from Echo (AUR)
 	optdepends = mullvad-vpn: connect Mullvad from Echo
 	optdepends = proton-vpn-cli: connect Proton VPN from Echo
-	source = echo::git+https://github.com/ohmygodjim/echo.git#tag=v1.1.0
+	source = echo::git+https://github.com/ohmygodjim/echo.git#tag=v1.1.1
 	source = https://github.com/transmission/transmission/releases/download/4.1.5/transmission-4.1.5.tar.xz
 	sha256sums = SKIP
 	sha256sums = 187b86e72850fad36d0cc29ec8a7e7983668c497c674c09247be881efe386105
