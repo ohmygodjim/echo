@@ -23,9 +23,8 @@ class Engine : public QObject {
     Q_PROPERTY(bool altSpeed READ altSpeed WRITE setAltSpeed NOTIFY changed)
     Q_PROPERTY(double prepareProgress READ prepareProgress NOTIFY changed)
     Q_PROPERTY(bool vpnBlocked READ vpnBlocked NOTIFY changed)
-    // A drive that can be ejected is there.
+    // A drive that can be unplugged is there.
     Q_PROPERTY(bool driveRemovable READ driveRemovable NOTIFY changed)
-    Q_PROPERTY(bool ejecting READ ejecting NOTIFY changed)
 
 public:
     enum State { Stopped, Starting, Ready, Preparing, Error };
@@ -45,7 +44,6 @@ public:
     double prepareProgress() const { return m_prepareProgress; }
     bool vpnBlocked() const { return m_vpnBlocked; }
     bool driveRemovable() const { return m_driveRemovable; }
-    bool ejecting() const { return m_ejecting; }
 
     // Lowercase, as the command line prints it.
     static QString stateName(State state);
@@ -55,7 +53,6 @@ public:
     Q_INVOKABLE void addFile(const QUrl &url);
     Q_INVOKABLE void pauseAll();
     Q_INVOKABLE void resumeAll();
-    Q_INVOKABLE void eject();
     Q_INVOKABLE void startEngine();
     Q_INVOKABLE void stopEngine();
     // The desktop's own file dialog; what is chosen there is added.
@@ -89,5 +86,4 @@ private:
     double m_prepareProgress = -1;
     bool m_vpnBlocked = false;
     bool m_driveRemovable = false;
-    bool m_ejecting = false;
 };

@@ -7,6 +7,8 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQmlExtensionPlugin>
+#include <QQmlProperty>
+#include <QQmlPropertyMap>
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
@@ -19,6 +21,9 @@
 #include "filepicker.h"
 #include "fixtures.h"
 #include "instance.h"
+#include "rpc_support.h"
+#include "rpcbackend.h"
+#include "session.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -515,43 +520,6 @@ private slots:
         QCoreApplication::removeTranslator(&translator);
     }
 
-    // The button is off and can't be hovered meanwhile, so the window says it.
-    void saysThatItIsEjectingWhileItIs() {
-        Window w("normal");
-        QVERIFY(w.window);
-        auto *toast = w.find("toast");
-        QVERIFY(toast && !toast->isVisible());
-        EngineStatus status;
-        status.driveName = "LIBRARY";
-        status.driveRemovable = true;
-        status.ejecting = true;
-        emit w.fake.backend->engineChanged(status);
-        QTRY_VERIFY(toast->isVisible());
-        QCOMPARE(toast->property("text").toString(), QString("Echo is ejecting LIBRARY"));
-        status.ejecting = false;
-        emit w.fake.backend->engineChanged(status);
-        QTRY_VERIFY(!toast->isVisible());
-    }
-
-    void safeToUnplugGoesTheMomentTheDriveIsMounted() {
-        Window w("normal");
-        QVERIFY(w.window);
-        auto *toast = w.find("toast");
-        EngineStatus status;
-        status.driveName = "LIBRARY";
-        status.driveMounted = false;
-        emit w.fake.backend->engineChanged(status);
-        emit w.fake.backend->actionFinished("eject", true, "Safe to unplug LIBRARY");
-        QTRY_VERIFY(toast->isVisible());
-        status.driveMounted = true;
-        emit w.fake.backend->engineChanged(status);
-        QVERIFY(!toast->isVisible());
-        // Gone, not hidden until the drive goes again.
-        status.driveMounted = false;
-        emit w.fake.backend->engineChanged(status);
-        QVERIFY(!toast->isVisible());
-    }
-
     // At the smallest window the app allows, in each language and at a larger
     // text size, every button and line of a dialog is inside it and whole.
     void dialogsFitTheSmallestWindow_data() {
@@ -652,6 +620,222 @@ private slots:
         w.click(w.find("startEngine"));
         QTRY_VERIFY(w.find("pauseAll")->isEnabled());
         QVERIFY(w.find("resumeAll")->isEnabled() && w.find("slow")->isEnabled());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // Resume on a full drive is for what the drive stopped, not for what was
+    // paused before or moved since.
+    void resumesOnlyWhatAFullDiskStopped() {
+        Window w("normal");
+        QVERIFY(w.window);
+        const int count = w.fake->torrents.count();
+        QVERIFY(count > 2);
+        const auto id = [&w](int i) { return w.fake->torrents.row(i).value("hash").toString(); };
+        const auto state = [&w](const QString &hash) { return w.fake->torrents.get(hash).value("state").toString(); };
+        const QString paused = id(0), first = id(1), second = id(2);
+        w.fake->torrents.pause(paused);
+        QCOMPARE(state(paused), QString("paused"));
+        QList<TorrentData> list;
+        for (int i = 0; i < count; ++i) {
+            TorrentData t;
+            t.hash = id(i);
+            t.name = w.fake->torrents.row(i).value("name").toString();
+            if (t.hash == first || t.hash == second) {
+                t.state = TorrentState::Error;
+                t.errorText = w.window->property("diskFullMessage").toString();
+            }
+            list << t;
+        }
+        emit w.fake.backend->torrentsChanged(list);
+        auto *resume = w.find("diskFullResume");
+        QVERIFY(resume);
+        QTRY_VERIFY(resume->isVisible());
+        QSignalSpy actions(&w.fake->engine, &Engine::actionFinished);
+        w.click(resume);
+        QTRY_COMPARE(actions.size(), 2);
+        for (const QList<QVariant> &action : std::as_const(actions))
+            QCOMPARE(action.at(0).toString(), QString("resume"));
+        // The fake publishes its own list again: the two are running, the
+        // paused one was left alone.
+        QCOMPARE(state(paused), QString("paused"));
+        QVERIFY(state(first) != "error" && state(first) != "paused");
+        QVERIFY(state(second) != "error" && state(second) != "paused");
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // An older lock is offered an update: nothing is taken away, and the card
+    // changes no settings.
+    void offersToUpdateTheLockWithoutTakingAnythingAway() {
+        Window w("normal");
+        QVERIFY(w.window);
+        QQmlPropertyMap older;
+        older.insert("needsSetup", false);
+        older.insert("lockUpdate", true);
+        older.insert("filmsEnabled", true);
+        older.insert("applying", false);
+        older.insert("lastError", QString());
+        older.insert("downloadDir", "/srv/demo/Downloads");
+        older.insert("filmsDir", "/srv/demo/Films");
+        w.window->setProperty("setupModel", QVariant::fromValue<QObject *>(&older));
+        const auto shown = [&w](const char *name) {
+            QQuickItem *found = w.find(name);
+            return found && found->isVisible();
+        };
+        QTRY_VERIFY(shown("lockUpdateBanner"));
+        QVERIFY(w.find("add")->isEnabled() && shown("list"));
+        QVERIFY(!shown("lockUpdateNote"));
+
+        w.click(w.find("lockUpdateOpen"));
+        QTRY_VERIFY(shown("lockUpdateNote"));
+        QCOMPARE(w.find("lockUpdateNote")->property("text").toString(),
+                 QString("Echo's VPN lock needs updating, and your torrents and settings are kept."));
+        QVERIFY(!shown("setupFolders") && !shown("setupFilms"));
+        // Why it failed is said on the card.
+        older.insert("lastError", "Setup failed: no");
+        QTRY_VERIFY(shown("setupError"));
+
+        QTRY_VERIFY(shown("lockUpdateLater"));
+        w.click(w.find("lockUpdateLater"));
+        QTRY_VERIFY(shown("lockUpdateBanner"));
+        QVERIFY(!shown("lockUpdateNote"));
+        QVERIFY(w.find("add")->isEnabled());
+
+        older.insert("lockUpdate", false);
+        QTRY_VERIFY(!shown("lockUpdateBanner"));
+        w.window->setProperty("setupModel", QVariant::fromValue<QObject *>(nullptr));
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+    }
+
+    // The card is made before the backend has read anything: it follows what is
+    // saved until you change it, or "Set up Echo" would save films off.
+    void theSetupCardFollowsWhatIsSavedUntilYouChangeIt() {
+        Window w("normal");
+        QVERIFY(w.window);
+        QTemporaryDir dir;
+        RpcOptions options = throwawayOptions(dir.path());
+        options.approvalsFile = dir.filePath("vpn.json");
+        options.findDaemon = [](const QString &) { return qint64(0); };
+        QDir().mkpath(options.configDir);
+        QFile config(options.configDir + "/echo-torrent.json");
+        QVERIFY(config.open(QIODevice::WriteOnly));
+        config.write(QJsonDocument(QJsonObject{{"downloadDir", dir.filePath("dl")},
+                                               {"moviesDir", dir.filePath("Films")},
+                                               {"filmsEnabled", true},
+                                               {"setupUnfinished", true}})
+                         .toJson());
+        config.close();
+        options.readConfig();
+        Session session(std::make_unique<RpcBackend>(options));
+        QQmlComponent component(&w.engine);
+        component.setData("import EchoTorrent\nFirstRunCard {}", QUrl("qrc:/card-test.qml"));
+        const std::unique_ptr<QObject> card(component.createWithInitialProperties(
+            {{"setup", QVariant::fromValue<QObject *>(&session.setup)}}));
+        QVERIFY2(card, qPrintable(component.errorString()));
+        session.start();
+        QTRY_VERIFY(session.setup.needsSetup());
+        QTRY_COMPARE(card->property("downloadDir").toString(), dir.filePath("dl"));
+        QCOMPARE(card->property("filmsDir").toString(), dir.filePath("Films"));
+        QTRY_COMPARE(card->property("filmsEnabled").toBool(), true);
+
+        // Yours from the moment you change it.
+        QVERIFY(QQmlProperty::write(card.get(), "filmsEnabled", false)); // as the switch does
+        session.setup.setFilmsEnabled(false);
+        session.setup.setFilmsEnabled(true);
+        QCOMPARE(card->property("filmsEnabled").toBool(), false);
+    }
+
+    // Under an older lock only "Update lock" works: nothing else offers to.
+    void anOlderLockOffersOnlyItsOwnUpdate() {
+        Window w("first-run-one");
+        QVERIFY(w.window);
+        QQmlPropertyMap older;
+        older.insert("needsSetup", false);
+        older.insert("lockUpdate", false);
+        older.insert("filmsEnabled", true);
+        older.insert("applying", false);
+        older.insert("lastError", QString());
+        w.window->setProperty("setupModel", QVariant::fromValue<QObject *>(&older));
+        w.fake->engine.startEngine(); // the banner is for a running engine
+        QObject *bridge = w.object("updatesBridge");
+        Updates updates(Update::Options{}, "system");
+        bridge->setProperty("backend", QVariant::fromValue<QObject *>(&updates));
+        const auto shown = [&w](const char *name) {
+            QQuickItem *found = w.find(name);
+            return found && found->isVisible();
+        };
+        auto *popover = w.object("updatesPopover");
+        popover->setProperty("visible", true);
+        QTRY_VERIFY(shown("vpnPill") && shown("vpnBanner") && shown("updateStrip"));
+        QTRY_VERIFY(popover->property("opened").toBool());
+        const auto finishing = [popover] {
+            auto *content = popover->property("contentItem").value<QQuickItem *>();
+            QQuickItem *found = item(content, "finishUpdateButton");
+            return found && found->isVisible();
+        };
+        QTRY_VERIFY(finishing());
+
+        older.insert("lockUpdate", true);
+        QTRY_VERIFY(shown("lockUpdateBanner"));
+        QTRY_VERIFY(!shown("vpnPill") && !shown("vpnBanner") && !shown("updateStrip"));
+        QTRY_VERIFY(!finishing());
+
+        older.insert("lockUpdate", false);
+        QTRY_VERIFY(shown("vpnPill") && shown("vpnBanner") && shown("updateStrip") && finishing());
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+        w.window->setProperty("setupModel", QVariant::fromValue<QObject *>(nullptr));
+        bridge->setProperty("backend", QVariant::fromValue<QObject *>(nullptr));
+    }
+
+    // "Allow folders" in UpdateStrip and UpdatesPopover calls Setup.applyFolders(),
+    // never updates.install("system").
+    void allowFoldersCallsSetupNotUpdater() {
+        QTemporaryDir dir;
+        const QString unit = dir.filePath("echo-torrent-engine.service");
+        const QString stamp = dir.filePath("system-revision");
+        QVERIFY(write(unit, "[Unit]"));
+        QVERIFY(write(stamp, "rev\n"));
+        Update::Options options;
+        options.systemUnit = unit;
+        options.systemStamp = stamp;
+        options.systemDir = dir.filePath("missing-system");
+        options.foldersShut = [] { return true; };
+
+        Window w("normal");
+        QVERIFY(w.window);
+        QObject *bridge = w.object("updatesBridge");
+        Updates updates(options, QString());
+        QCOMPARE(updates.items().size(), 1);
+        QCOMPARE(updates.items()[0].toMap().value("latest").toString(), QString("folders"));
+        bridge->setProperty("backend", QVariant::fromValue<QObject *>(&updates));
+
+        QSignalSpy foldersSpy(w.fake.backend, &Backend::foldersFinished);
+        auto *strip = w.find("updateStrip");
+        QTRY_VERIFY(strip && strip->isVisible());
+        QQuickItem *stripButton = item(strip, "allowFoldersButton");
+        QTRY_VERIFY(stripButton && stripButton->isVisible() && stripButton->width() > 0);
+        QTest::qWait(50);
+        const QPointF pt = stripButton->mapToScene(QPointF(stripButton->width() / 2, stripButton->height() / 2));
+        QVERIFY2(w.window->contentItem()->contains(pt),
+                 qPrintable(QString("pt=(%1,%2) win=(%3,%4)").arg(pt.x()).arg(pt.y()).arg(w.window->width()).arg(w.window->height())));
+        w.click(stripButton);
+        QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
+        QTRY_COMPARE_WITH_TIMEOUT(foldersSpy.count(), 1, 2000);
+        QVERIFY2(!updates.progressText().contains("cmake --install"), qPrintable(updates.progressText()));
+        QVERIFY2(!updates.progressText().contains("Reinstall Echo"), qPrintable(updates.progressText()));
+
+        auto *popover = w.object("updatesPopover");
+        popover->setProperty("visible", true);
+        QTRY_VERIFY(popover->property("opened").toBool());
+        auto *content = popover->property("contentItem").value<QQuickItem *>();
+        QQuickItem *popoverButton = item(content, "finishUpdateButton");
+        QTRY_VERIFY(popoverButton && popoverButton->isVisible() && popoverButton->width() > 0);
+        QTest::qWait(50);
+        w.click(popoverButton);
+        QTRY_COMPARE_WITH_TIMEOUT(foldersSpy.count(), 2, 2000);
+        QVERIFY2(!updates.progressText().contains("cmake --install"), qPrintable(updates.progressText()));
+        QVERIFY2(!updates.progressText().contains("Reinstall Echo"), qPrintable(updates.progressText()));
+
+        bridge->setProperty("backend", QVariant::fromValue<QObject *>(nullptr));
         QVERIFY2(w.warnings.isEmpty(), qPrintable(w.warnings.join('\n')));
     }
 
@@ -1005,8 +1189,6 @@ private slots:
     void ssdMinimalHidesDriveAndFilms() {
         Window w("ssd-minimal");
         QVERIFY(w.window);
-        auto *eject = w.find("releaseDrive");
-        QVERIFY(!eject || !eject->isVisible());
         const QString allText = collectTexts(w.window->contentItem()).join('\n');
         QVERIFY(allText.contains("412 GB free"));
         QVERIFY(!allText.contains("Library:"));
@@ -1029,7 +1211,7 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
 
         const QStringList names = {
-            "pause", "play", "folder", "search", "info", "eject",
+            "pause", "play", "folder", "search", "info",
             "close", "plus", "minus", "chevron", "trash", "settings"
         };
         auto *img = icon->findChild<QQuickItem *>();

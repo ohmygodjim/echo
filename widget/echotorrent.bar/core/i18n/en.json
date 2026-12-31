@@ -63,8 +63,6 @@
   "action.resume": "Resume",
   "action.pauseAll": "Pause All",
   "action.resumeAll": "Resume All",
-  "action.eject": "Eject %1",
-  "action.ejecting": "Ejecting…",
   "label.preparing": "Prep…",
   "label.preparingPct": "Prep %1%",
   "label.vpn": "VPN",

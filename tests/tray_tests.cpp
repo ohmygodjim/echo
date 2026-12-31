@@ -23,7 +23,6 @@ class TrayTests : public QObject {
                                   bool blocked = false,
                                   bool driveRemovable = false,
                                   bool driveMounted = true,
-                                  bool ejecting = false,
                                   const QString &driveName = QString(),
                                   const QString &provider = QStringLiteral("NordVPN"),
                                   qint64 down = 0,
@@ -47,7 +46,6 @@ class TrayTests : public QObject {
             {QStringLiteral("vpn"), vpn},
             {QStringLiteral("driveMounted"), driveMounted},
             {QStringLiteral("driveRemovable"), driveRemovable},
-            {QStringLiteral("ejecting"), ejecting},
             {QStringLiteral("driveName"), driveName},
             {QStringLiteral("down"), down},
             {QStringLiteral("up"), up},
@@ -62,13 +60,12 @@ private slots:
         QVERIFY(tray.applyStatusJson(makeStatus(
             QStringLiteral("running"), QStringLiteral("on"),
             true, true, true, false, false,
-            false, true, false, QString(), QStringLiteral("NordVPN"),
+            false, true, QString(), QStringLiteral("NordVPN"),
             2 * 1024 * 1024, 128 * 1024, 2, 5)));
 
         QVERIFY(!tray.iconCrossed());
         QVERIFY(tray.canBulkToggle());
         QCOMPARE(tray.bulkActionLabel(), QStringLiteral("Pause All"));
-        QVERIFY(!tray.canEject()); // SSD-minimal: not removable
         QCOMPARE(tray.vpnLabel(), QStringLiteral("NordVPN"));
         QVERIFY(tray.statusHeaderText().contains(QStringLiteral("2.0 MB/s")));
         QVERIFY(tray.statusHeaderText().contains(QStringLiteral("128 KB/s")));
@@ -100,26 +97,23 @@ private slots:
         }
     }
 
-    void removableDriveShowsEjectAndMissingHidesBulkToggle() {
+    void missingRemovableDriveHidesBulkToggle() {
         EchoTray tray;
         QVERIFY(tray.applyStatusJson(makeStatus(
             QStringLiteral("running"), QStringLiteral("on"),
             true, true, true, false, false,
-            true, true, false, QStringLiteral("BackupDrive"), QStringLiteral("ProtonVPN"),
+            true, true, QStringLiteral("BackupDrive"), QStringLiteral("ProtonVPN"),
             0, 0, 0, 3)));
 
-        QVERIFY(tray.canEject());
-        QCOMPARE(tray.ejectLabel(), QStringLiteral("Eject BackupDrive"));
         QVERIFY(tray.canBulkToggle());
         QCOMPARE(tray.bulkActionLabel(), QStringLiteral("Resume All"));
         QCOMPARE(tray.pollIntervalMs(), 30000);
 
-        // Missing removable drive hides both Eject and bulk toggle.
+        // Missing removable drive hides the bulk toggle.
         QVERIFY(tray.applyStatusJson(makeStatus(
             QStringLiteral("running"), QStringLiteral("on"),
             true, true, true, false, false,
-            true, false, false, QStringLiteral("BackupDrive"))));
-        QVERIFY(!tray.canEject());
+            true, false, QStringLiteral("BackupDrive"))));
         QVERIFY(!tray.canBulkToggle());
     }
 
@@ -130,7 +124,6 @@ private slots:
             true, true, true, false, false)));
         QVERIFY(tray.iconCrossed());
         QVERIFY(!tray.canBulkToggle());
-        QVERIFY(!tray.canEject());
         QVERIFY(tray.statusHeaderText().contains(QStringLiteral("Stopped")));
     }
 
@@ -140,7 +133,7 @@ private slots:
         QVERIFY(tray.applyStatusJson(makeStatus(
             QStringLiteral("running"), QStringLiteral("unverified"),
             true, true, false, false, false,
-            false, true, false, QString(), QStringLiteral("wg-quick"))));
+            false, true, QString(), QStringLiteral("wg-quick"))));
         QVERIFY(tray.iconCrossed());
         QVERIFY(!tray.canBulkToggle());
         QCOMPARE(tray.vpnLabel(), QStringLiteral("Checking VPN lock…"));
@@ -150,7 +143,7 @@ private slots:
         QVERIFY(tray.applyStatusJson(makeStatus(
             QStringLiteral("running"), QStringLiteral("down"),
             true, true, false, false, false,
-            false, true, false, QString(), QStringLiteral("NetworkManager"))));
+            false, true, QString(), QStringLiteral("NetworkManager"))));
         QVERIFY(tray.iconCrossed());
         QVERIFY(!tray.canBulkToggle());
         QCOMPARE(tray.vpnLabel(), QStringLiteral("Checking VPN lock…"));
@@ -159,13 +152,13 @@ private slots:
         QVERIFY(tray.applyStatusJson(makeStatus(
             QStringLiteral("running"), QStringLiteral("on"),
             true, true, true, false, false,
-            false, true, false, QString(), QStringLiteral("wg-quick"))));
+            false, true, QString(), QStringLiteral("wg-quick"))));
         QCOMPARE(tray.vpnLabel(), QStringLiteral("WireGuard"));
 
         QVERIFY(tray.applyStatusJson(makeStatus(
             QStringLiteral("running"), QStringLiteral("on"),
             true, true, true, false, false,
-            false, true, false, QString(), QStringLiteral("NetworkManager"))));
+            false, true, QString(), QStringLiteral("NetworkManager"))));
         QCOMPARE(tray.vpnLabel(), QStringLiteral("VPN"));
     }
 

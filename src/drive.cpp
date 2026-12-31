@@ -78,12 +78,31 @@ QList<Entry> table(const QString &mountinfo) {
     return mounts;
 }
 
+// btrfs numbers its mounts itself (0:N): the device is the one the source names.
+// Looked up in /sys, which is there where /dev has no drives.
+QByteArray blockOf(const QByteArray &number, const QString &source) {
+    if (!number.startsWith("0:"))
+        return number;
+    QString name = QFileInfo(source).canonicalFilePath();
+    name = QFileInfo(name.isEmpty() ? source : name).fileName();
+    const QDir classes(places.classes);
+    const auto read = [&classes](const QString &file) {
+        QFile f(classes.filePath(file));
+        return f.open(QIODevice::ReadOnly) ? f.readAll().trimmed() : QByteArray();
+    };
+    if (source.startsWith("/dev/mapper/"))
+        for (const QString &entry : classes.entryList(QDir::Dirs | QDir::NoDotAndDotDot))
+            if (read(entry + "/dm/name") == QFile::encodeName(source.mid(12)))
+                name = entry;
+    return read(name + "/dev");
+}
+
 QString uuidOf(const QByteArray &device) {
     const QList<QByteArray> parts = device.split(':');
     if (parts.size() != 2)
         return {};
     const dev_t wanted = makedev(parts[0].toUInt(), parts[1].toUInt());
-    const QDir links("/dev/disk/by-uuid");
+    const QDir links(places.byUuid);
     for (const QString &name : links.entryList(QDir::System | QDir::Files | QDir::NoDotAndDotDot)) {
         struct stat info {};
         if (::stat(QFile::encodeName(links.filePath(name)).constData(), &info) == 0 && S_ISBLK(info.st_mode)
@@ -92,13 +111,19 @@ QString uuidOf(const QByteArray &device) {
     }
     // The engine's unit has the links but not the devices they lead to: told
     // apart by the kernel's name for the device instead.
-    const QString kernel = QFileInfo("/sys/dev/block/" + QString::fromLatin1(device)).symLinkTarget();
+    const QString kernel = QFileInfo(places.devices + "/" + QString::fromLatin1(device)).symLinkTarget();
     for (const QString &name : links.entryList(QDir::System | QDir::Files | QDir::NoDotAndDotDot)) {
         if (!kernel.isEmpty()
             && QFileInfo(QFileInfo(links.filePath(name)).symLinkTarget()).fileName() == QFileInfo(kernel).fileName())
             return name;
     }
     return {};
+}
+
+// Plugged in, but udev hasn't read its file system yet. Where udev's records
+// can't be seen at all (the engine's unit), there is nothing to wait for.
+bool stillBeingRead(const QByteArray &device) {
+    return QFileInfo::exists(places.udev) && !QFileInfo::exists(places.udev + "/b" + QString::fromLatin1(device));
 }
 
 } // namespace
@@ -123,10 +148,19 @@ Mount at(const QString &point, const QString &mountinfo) {
     // A block device that has been pulled out leaves its mount behind for a
     // moment; its entry under /sys is gone at once.
     const bool block = top.source.startsWith("/dev/");
-    const bool there = !block || QFileInfo::exists("/sys/dev/block/" + QString::fromLatin1(top.device));
+    const QByteArray device = block ? blockOf(top.device, top.source) : top.device;
+    const bool there = !block || (!device.isEmpty()
+                                  && QFileInfo::exists(places.devices + "/" + QString::fromLatin1(device)));
+    mount.block = QString::fromLatin1(device);
     mount.usable = there && !top.readOnly;
-    if (there && block)
-        mount.uuid = uuidOf(top.device);
+    // Until then nothing tells it: its device's name may have been another
+    // drive's, and so may a link udev has yet to renew.
+    if (there && block) {
+        mount.unread = stillBeingRead(device);
+        if (mount.unread)
+            return mount;
+        mount.uuid = uuidOf(device);
+    }
     if (mount.uuid.isEmpty())
         mount.uuid = top.type + ":" + top.source;
     return mount;

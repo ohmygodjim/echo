@@ -13,6 +13,10 @@ Setup::Setup(Backend *backend, QObject *parent) : QObject(parent), m_backend(bac
     connect(backend, &Backend::filmsDirChosen, this, &Setup::filmsDirChosen);
 }
 
+bool Setup::lockUpdate() const {
+    return m_backend->lockUpdate();
+}
+
 void Setup::setDownloadDir(const QString &path) {
     if (!m_status.applying && path != m_status.downloadDir)
         m_backend->setDownloadDir(path);

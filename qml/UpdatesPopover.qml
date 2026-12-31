@@ -12,6 +12,7 @@ Popup {
     Binding on exit { when: Theme.reducedMotion; value: null }
 
     property var updates: null
+    property bool lockUpdate: false // an older VPN lock: "Update lock" is what finishes it
     property bool rightToLeft: false
     property string appFontFamily: "monospace"
     property color surfaceColor: ColorUtil.surfaceElevated(Theme.background, Theme.foreground, Theme.light, Theme.colors.lighter_background)
@@ -167,12 +168,14 @@ Popup {
 
                     AccentButton {
                         objectName: itemRow.kind === "system" ? "finishUpdateButton" : ""
-                        visible: itemRow.kind === "system" || !popup.isPackaged
+                        visible: itemRow.kind === "system" ? !popup.lockUpdate : !popup.isPackaged
                         text: itemRow.kind !== "system" ? (itemRow.isSecurity ? qsTr("Update now") : qsTr("Update"))
                               : itemRow.latest === "folders" ? qsTr("Allow folders") : qsTr("Finish update")
                         fontPixelSize: Math.max(10, Theme.textSize - 2)
                         onClicked: {
-                            if (popup.updates)
+                            if (itemRow.kind === "system" && itemRow.latest === "folders")
+                                Setup.applyFolders()
+                            else if (popup.updates)
                                 popup.updates.install(itemRow.kind)
                         }
                     }

@@ -20,11 +20,6 @@
 
 namespace Prepare {
 
-bool State::ejecting() const {
-    return (eject.phase == "asked" || eject.phase == "working")
-        && QDateTime::currentSecsSinceEpoch() - eject.at < 180;
-}
-
 Job *State::find(const QString &hash) {
     for (Job &job : jobs)
         if (job.hash == hash)
@@ -41,7 +36,7 @@ Job &State::add(const QString &hash) {
         job->error.clear();
         return *job;
     }
-    jobs << Job{hash, false, {}, QDateTime::currentSecsSinceEpoch()};
+    jobs << Job{hash, false, {}, QDateTime::currentSecsSinceEpoch(), {}};
     return jobs.last();
 }
 
@@ -77,7 +72,7 @@ State parse(const QByteArray &json) {
         const QString hash = o.value("hash").toString();
         if (!hash.isEmpty() && !state.find(hash))
             state.jobs << Job{hash, o.value("verify").toBool(), o.value("error").toString(),
-                              o.value("addedAt").toInteger()};
+                              o.value("addedAt").toInteger(), o.value("uuid").toString()};
     }
     const QJsonObject made = all.value("made").toObject();
     for (auto it = made.begin(); it != made.end(); ++it)
@@ -93,16 +88,14 @@ State parse(const QByteArray &json) {
             lost.resume << hash.toString();
         state.drives.insert(it.key(), lost);
     }
-    const QJsonObject eject = all.value("eject").toObject();
-    state.eject = {eject.value("id").toInteger(), eject.value("phase").toString(), eject.value("drive").toString(),
-                   eject.value("detail").toString(), eject.value("at").toInteger()};
     return state;
 }
 
 QByteArray print(const State &state) {
     QJsonArray jobs;
     for (const Job &job : state.jobs)
-        jobs << QJsonObject{{"hash", job.hash}, {"verify", job.verify}, {"error", job.error}, {"addedAt", job.addedAt}};
+        jobs << QJsonObject{{"hash", job.hash}, {"verify", job.verify}, {"error", job.error},
+                            {"addedAt", job.addedAt}, {"uuid", job.uuid}};
     QJsonObject made;
     for (auto it = state.made.begin(); it != state.made.end(); ++it)
         made.insert(it.key(), it.value());
@@ -112,10 +105,7 @@ QByteArray print(const State &state) {
     QJsonObject known;
     for (auto it = state.known.begin(); it != state.known.end(); ++it)
         known.insert(it.key(), it.value());
-    const Eject &e = state.eject;
-    const QJsonObject eject{{"id", e.id}, {"phase", e.phase}, {"drive", e.drive}, {"detail", e.detail}, {"at", e.at}};
-    return QJsonDocument(QJsonObject{{"jobs", jobs}, {"made", made}, {"drives", drives}, {"known", known},
-                                     {"eject", eject}}).toJson();
+    return QJsonDocument(QJsonObject{{"jobs", jobs}, {"made", made}, {"drives", drives}, {"known", known}}).toJson();
 }
 
 QByteArray contents(const QString &path) {
@@ -149,7 +139,7 @@ bool Store::update(const std::function<void(State &)> &change) const {
     const QByteArray after = print(state);
     // Nothing is written when nothing changed: this runs every second.
     const bool empty = state.jobs.isEmpty() && state.made.isEmpty() && state.drives.isEmpty()
-        && state.known.isEmpty() && !state.eject.id;
+        && state.known.isEmpty();
     const bool ok = after == before || (empty && before.isEmpty()) || save(stateFile(), after);
     ::close(held);
     return ok;

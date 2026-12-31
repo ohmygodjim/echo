@@ -27,8 +27,7 @@ Bytes are bytes, rates bytes per second, times seconds, progress 0 to 1.
 | `vpnBlocked` | the engine runs but can reach nobody: the VPN is off, or the tunnel was made anew and the engine not restarted since. Everything local still works. With the VPN on again, `startEngine()` restarts it |
 | signal `driveReturned(driveName)` | the download drive is back after being gone; what ran on it is being resumed |
 | `altSpeed` | writable; changes once the engine confirms |
-| `driveRemovable`, `ejecting` | a drive that can be ejected is there; an eject is running |
-| `eject()` | pauses what is on the drive and unmounts it; reports once, as action `eject` |
+| `driveRemovable` | a drive that can be unplugged is there |
 | `addMagnet(text)`, `addFile(url)`, `pauseAll()`, `resumeAll()`, `startEngine()`, `stopEngine()` | |
 | `browseTorrent()` | the desktop portal's file dialog; what is chosen is added, then `torrentFileChosen` |
 | signal `actionFinished(action, ok, message)` | **every** action in the app reports here, once; `message` is translated, for a toast |
@@ -39,7 +38,7 @@ have the state `preparing`. `Starting` also covers "alive but not answering
 yet". The engine is `Stopped` only when its process is gone.
 
 `action` is one of `add pause resume pauseAll resumeAll verify remove
-openFolder altSpeed startEngine stopEngine file option connectVpn move eject rename undoRename`.
+openFolder altSpeed startEngine stopEngine file option connectVpn move rename undoRename`.
 
 `openFolder` answers when the drive does: its `actionFinished` can come seconds
 after the call.
@@ -156,7 +155,9 @@ The record counts only if root alone can write it and its folder. The probe
 (`src/tunnelprobe.h`) is a small process `echo-torrent confine` leaves in the
 engine's unit, so it is under the same restrictions; it asks the engine's own
 name servers for the root zone's name servers over the locked interface, every
-30 s, and writes `probe.json` in the unit's runtime directory.
+30 s, and serves its report on `probe.sock` in the unit's runtime directory.
+Readers verify the peer via `SO_PEERCRED`, `SO_PEERPIDFD`, and
+`/proc/<pid>/cgroup` so only the engine's own unit can answer.
 
 ### Detection
 `detected` lists tunnels by kernel kind (`wireguard`, `ovpn`, L3 `tun`),
@@ -171,14 +172,16 @@ Surfshark, Tailscale, wg-quick, NetworkManager, else empty.
 ### Setup
 `needsSetup applying applyMessage lastError downloadDir downloadDirOnRemovable
 downloadDirNeedsPrealloc filmsEnabled filmsDir foldersPendingApply
-engineRestartNeeded`; `setDownloadDir(path)`, `setFilmsEnabled(on)`,
+engineRestartNeeded lockUpdate`; `setDownloadDir(path)`, `setFilmsEnabled(on)`,
 `setFilmsDir(path)`, `browseDownloadDir()`, `browseFilmsDir()`,
 `runSetup(interface, provider, downloadDir, filmsEnabled, filmsDir)`,
 `applyFolders()`; signals `setupFinished` and `foldersFinished` (each
 `(ok, message)`),
 `downloadDirChosen(path)`, `filmsDirChosen(path)` (report only: the window then
 calls the setter). While `needsSetup`, nothing is written until `runSetup`
-succeeds, and its arguments are what counts. An install with valid settings and
+succeeds, and its arguments are what counts. `lockUpdate` is true when a
+`0.1.3` legacy lock is present and should be migrated via **Update lock**,
+keeping torrents, folders, and settings. An install with valid settings and
 an approved lock doesn't need setup and keeps its settings. Films are on only
 where the settings say so.
 
@@ -254,7 +257,7 @@ Nothing is copied, deleted or written over.
   anthology (with several videos: left alone), ffprobe failed, or the name is
   taken. A title known to end in a year (`movienames.cpp`) with no other year
   has no release year.
-- Waits for: all wanted files under their final names, no fill, eject, move or
+- Waits for: all wanted files under their final names, no fill, move or
   engine update, the drive there, and, for a torrent that runs, the VPN check.
 - `ffprobe` is only run shut in by `bwrap` (`movienames.cpp`): that one file,
   `/usr`, no network, 2 GiB, 20 s of CPU, 30 s in all. Without it, or if it
@@ -304,7 +307,6 @@ Parsed before any GUI starts.
 echo-torrent [open] [MAGNET|FILE.torrent ...]
 echo-torrent status [--json]          (always JSON)
 echo-torrent pause HASH | resume HASH | pause-all | resume-all
-echo-torrent eject                        pause what is on the drive and unmount it
 echo-torrent self-test                    from the engine's unit: is it really shut in?
 echo-torrent engine-check                 may the engine be started?
 echo-torrent prepare                      the helper: fills files, watches drives
@@ -321,8 +323,8 @@ moves the settings' RPC socket into the service's runtime directory and records
 which interface the tunnel is. It needs no display and no running engine. The
 Start Engine button asks the same, without the last part.
 
-`prepare` is run by `echo-torrent-prepare.service` (a user unit), enabled from
-login by `bin/install-system`; the window starts it if it isn't running. One at
+`prepare` is run by `echo-torrent-prepare.service` (a user unit), started by
+the window if it isn't running. One at
 a time, and it survives the window closing. With no engine and nothing queued it
 sleeps until the engine's folder appears, a job is queued or a drive comes or
 goes; an idle engine is asked every 15 seconds, one with something running on a
@@ -336,7 +338,7 @@ minute after there is nothing to do.
  "vpn": {"connected": true, "locked": true, "exposed": false, "blocked": false, "location": "Amsterdam",
          "statusText": "…", "lockState": "on", "configured": true, "provider": "Surfshark",
          "interface": "surfshark0", "pendingApply": false},
- "driveMounted": true, "driveName": "Library", "driveRemovable": true, "ejecting": false, "down": 0, "up": 0, "active": 0,
+ "driveMounted": true, "driveName": "Library", "driveRemovable": true, "down": 0, "up": 0, "active": 0,
  "torrents": [{"hash": "…", "name": "…", "state": "seeding", "progress": 1,
                "down": 0, "up": 0, "eta": -1, "pending": false, "preparedBytes": 0, "prepareTotal": 0,
                "prepareRate": 0, "prepareEta": -1, "prepareAhead": -1, "error": ""}]}
@@ -504,8 +506,8 @@ The fake keeps its state per process and touches no file, daemon or network.
 | Echo's settings, optional | `~/.config/echo-torrent/echo-torrent.json`: `downloadDir`, `moviesDir`, `mount`, `filmsEnabled`, `vpnConnectCommand`, `vpnStateFile` |
 | The daemon's `-g` directory | `~/.config/echo-torrent/engine/` (never `~/.config/transmission`) |
 | RPC | the Unix socket named by that `settings.json`: `/run/echo-torrent-engine/rpc.sock` |
-| Engine | `echo-torrent-engine.service`, a system unit (`share/system/`, installed by `bin/install-system`) |
-| Its folders | `/etc/echo-torrent/folders.json`, written by `bin/install-system` |
+| Engine | `echo-torrent-engine@.service`, a system unit (`share/system/`) |
+| Its folders | `/etc/echo-torrent/folders.json`, written by `echo-lock` |
 | Helper | `echo-torrent-prepare.service`, a user unit |
 | Helper's queue and drive notes | `~/.config/echo-torrent/prepare.json` |
 | Its progress | `$XDG_RUNTIME_DIR/echo-torrent/prepare.json` |
@@ -530,7 +532,7 @@ The fake keeps its state per process and touches no file, daemon or network.
   exists under its final name, refuses links, and checks before every batch that
   the file is still the one it opened. Free space is checked first.
 - **What the engine reaches.** The unit shuts it into the folders
-  `bin/install-system` checked ([how-it-works.md](how-it-works.md)). Echo refuses to start the engine, add or
+  `echo-lock` checked ([how-it-works.md](how-it-works.md)). Echo refuses to start the engine, add or
   move when `downloadDir` or `moviesDir` is outside them, and offers the
   in-app "Allow folders" action. The updater offers it too: a `system` item whose
   `latest` is `folders`, shown as "Allow folders" (empty: the system files are

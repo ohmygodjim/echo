@@ -1,7 +1,6 @@
 // The helper, `echo-torrent prepare`: what has to go on whether or not a window is
 // open. It is one systemd user service (share/echo-torrent-prepare.service.in),
-// enabled from login by bin/install-system and started by the window if it
-// isn't running. With nothing to do it sleeps until the engine's folder
+// started by the window if it isn't running. With nothing to do it sleeps until the engine's folder
 // appears, a job is queued or a drive comes or goes. One started for a moved
 // configuration (tests, development) leaves instead.
 //
@@ -85,11 +84,6 @@ private:
     // Hands the engine what was opened while it couldn't take it (pending.h).
     void deliver();
     void takeHeld();
-    void eject();
-    // What became of one drive: a phase of Prepare::Eject, and its detail.
-    std::pair<QString, QString> ejectDrive(const QString &mount);
-    // lateData is set if a web seed may still be answering for one of them.
-    bool pauseDrive(const QString &mount, bool &lateData);
     void restartEngine();
     void checkAgain(const QString &mount, const QList<QJsonObject> &torrents);
     void guardDrives(const QJsonArray &torrents);
@@ -107,6 +101,8 @@ private:
     // What has to hold for files to change place; the returned hold keeps the
     // updater and the window's moves out meanwhile.
     std::shared_ptr<void> mayRename(const QJsonObject &torrent);
+    bool filesThere(const QString &hash, const QString &folder);
+    bool renamingFilesThere(const Names::Journal &journal);
     // True if this one was looked at, whatever came of it.
     bool consider(const QJsonArray &torrents, const QString &hash);
     // What a click asked for; the code of the answer.

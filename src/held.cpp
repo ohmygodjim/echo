@@ -78,8 +78,11 @@ bool hold(const RpcOptions &options) {
                 if (folder == root || folder.startsWith(root + "/"))
                     seen = root;
             const Drive::Mount drive = Drive::at(seen, options.mountTable);
-            const QString uuid = state.known.value(mount);
-            checked.insert(mount, drive.usable && (uuid.isEmpty() || uuid == drive.uuid) ? QString() : mount);
+            // A mount nothing was ever recorded for takes any drive udev has
+            // read: there is none to tell it from.
+            const QString uuid = state.known.value(mount, state.drives.value(mount).uuid);
+            const bool there = drive.usable && !drive.unread && (uuid.isEmpty() || uuid == drive.uuid);
+            checked.insert(mount, there ? QString() : mount);
         }
         return checked.value(mount);
     };
@@ -143,22 +146,6 @@ bool hold(const RpcOptions &options) {
         all.insert(it.key(), hashes);
     }
     return write(listFile(options.engineDir), QJsonDocument(all).toJson()) && whole;
-}
-
-QString driveToEject(const RpcOptions &options) {
-    const QString mount = options.downloadMount.isEmpty() ? options.moviesMount : options.downloadMount;
-    return !mount.isEmpty() && Drive::at(mount, options.mountTable).usable ? mount : QString();
-}
-
-qint64 askEject(const RpcOptions &options) {
-    const QString mount = driveToEject(options);
-    if (mount.isEmpty())
-        return 0;
-    const qint64 id = QDateTime::currentMSecsSinceEpoch();
-    Prepare::Store(options.configDir).update([&](Prepare::State &state) {
-        state.eject = {id, "asked", QFileInfo(mount).fileName(), {}, id / 1000};
-    });
-    return id;
 }
 
 } // namespace Held

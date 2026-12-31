@@ -60,13 +60,31 @@ if [[ -z $dest ]]; then
   systemctl stop echo-torrent-watch.service 2>/dev/null || true
   mapfile -t units < <({
     systemctl list-units --all --plain --no-legend 'echo-torrent*' | awk '{ print $1 }'
+    systemctl list-units --plain --no-legend --all 'echo-torrent-engine@*.service' | awk '{ print $1 }'
     systemctl list-unit-files --no-legend 'echo-torrent*' | awk '{ print $1 }'
   } | grep -E '^echo-torrent.*\.(service|timer|socket|path)$' | sort -u)
+  engine_units=()
   for unit in "${units[@]}"; do
     [[ $unit != *@.* ]] || continue
     [[ $unit == echo-torrent-engine.service || $unit == echo-torrent-engine@?* ]] || continue
+    engine_units+=("$unit")
     systemctl stop "$unit"
   done
+  still_active=()
+  for unit in "${engine_units[@]}"; do
+    if ! state=$(systemctl show -P ActiveState "$unit" 2>/dev/null) || [[ -z $state ]]; then
+      still_active+=("$unit (unknown)")
+      continue
+    fi
+    case "$state" in
+      inactive|failed) ;;
+      *) still_active+=("$unit ($state)") ;;
+    esac
+  done
+  if ((${#still_active[@]})); then
+    echo "remove-system: engine still active (${still_active[*]}); leaving units and nftables table untouched." >&2
+    exit 1
+  fi
   for unit in "${units[@]}"; do
     [[ $unit == *@.* ]] || systemctl stop "$unit" 2>/dev/null
     systemctl disable "$unit" 2>/dev/null

@@ -201,8 +201,6 @@ void RpcBackend::resume(const QString &hash) {
     checkDrive([this, hash] {
         if (onMissingDrive(m_known.value(hash).folder))
             return finish("resume", false, driveProblem());
-        if (const QString busy = ejectingProblem(); !busy.isEmpty())
-            return finish("resume", false, busy);
         ifTied([this, hash] {
             const QString name = plain(m_known.value(hash).name);
             if (queued(hash))
@@ -242,8 +240,6 @@ void RpcBackend::resumeAll() {
     checkDrive([this] {
         if (!driveUsable())
             return finish("resumeAll", false, driveProblem());
-        if (const QString busy = ejectingProblem(); !busy.isEmpty())
-            return finish("resumeAll", false, busy);
         ifTied([this] {
             // Those being prepared are left to it; those that must be go to it.
             QStringList start, queue;
@@ -283,8 +279,6 @@ void RpcBackend::verify(const QString &hash) {
     checkDrive([this, hash] {
         if (onMissingDrive(m_known.value(hash).folder))
             return finish("verify", false, driveProblem());
-        if (const QString busy = ejectingProblem(); !busy.isEmpty())
-            return finish("verify", false, busy);
         if (queued(hash))
             return finish("verify", false, tr("%1 is being prepared").arg(plain(m_known.value(hash).name)));
         simple("verify", "torrent_verify", {{"ids", one(hash)}},
@@ -475,11 +469,6 @@ void RpcBackend::add(const Pending &torrent) {
             if (torrent.held)
                 return hold(torrent);
             return added(torrent, false, shut);
-        }
-        if (const QString busy = ejectingProblem(); !busy.isEmpty()) {
-            if (torrent.held)
-                return hold(torrent);
-            return added(torrent, false, busy);
         }
         if (!driveUsable()) {
             // One already waiting goes on waiting for the drive.
@@ -1144,10 +1133,14 @@ void RpcBackend::saveMove(const std::shared_ptr<Move> &move, const QString &mess
     if (!move->running)
         return moveFinished(move, true, message);
     rpc("torrent_stop", {{"ids", one(move->hash)}}, m_options.actionTimeoutMs,
-        [this, move](const RpcReply &) {
+        [this, move, message](const RpcReply &) {
+            // What the torrent says it is now counts, not the answer to the stop.
             waitFor(move->hash, {"status"}, [](const QJsonObject &t) { return t.value("status").toInt(-1) == 0; },
-                [this, move](bool, bool, const QJsonObject &) {
-                    moveFinished(move, true, tr("Moved to %1").arg(move->folderName));
+                [this, move, message](bool stopped, bool, const QJsonObject &) {
+                    // The files are where they were sent either way.
+                    moveFinished(move, true, stopped ? message
+                        : tr("%1. Echo couldn't pause it, so it may still be seeding and the new location may not be saved")
+                              .arg(message));
                 }, m_options.actionTimeoutMs);
         });
 }

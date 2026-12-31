@@ -12,6 +12,8 @@ class Backend;
 class Setup : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool needsSetup READ needsSetup NOTIFY changed)
+    // Offered, not needed: what is here goes on working until it is done.
+    Q_PROPERTY(bool lockUpdate READ lockUpdate NOTIFY changed)
     Q_PROPERTY(bool applying READ applying NOTIFY changed)
     Q_PROPERTY(QString applyMessage READ applyMessage NOTIFY changed)
     Q_PROPERTY(QString lastError READ lastError NOTIFY changed)
@@ -27,6 +29,7 @@ public:
     explicit Setup(Backend *backend, QObject *parent = nullptr);
 
     bool needsSetup() const { return m_status.needsSetup; }
+    bool lockUpdate() const;
     bool applying() const { return m_status.applying; }
     QString applyMessage() const { return m_status.applyMessage; }
     QString lastError() const { return m_status.lastError; }

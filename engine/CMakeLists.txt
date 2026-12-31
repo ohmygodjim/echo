@@ -31,9 +31,7 @@ target_compile_definitions(echo_torrent_core PRIVATE
   ECHO_UPDATE_REMOTE="${echo_remote}"
   ECHO_RELEASE_KEY="${echo_release_key}" ECHO_SIGNED_BY="${ECHO_TORRENT_SIGNED_BY}")
 
-# The parts that need root, kept with the app so that an update can bring them
-# and `echo-torrent update --finish` install them.
-install(PROGRAMS ${CMAKE_SOURCE_DIR}/bin/install-system DESTINATION lib/echo-torrent/system/bin)
+# The parts that need root, kept with the app so that an update can bring them.
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/share/system/ DESTINATION lib/echo-torrent/system/share/system)
 
 if(NOT ECHO_TORRENT_ENGINE)

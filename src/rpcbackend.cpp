@@ -424,7 +424,10 @@ RpcBackend::Sight RpcBackend::see(const RpcOptions &given, int peerPort, qint64 
     sight.recreated = sight.pid > 0 && vpnRecreated(options);
     if (sight.lock.valid) {
         QByteArray report;
-        if (SafeFile::read(QFileInfo(engineSocket(options)).path() + "/" + TunnelProbe::kReportName, 4096, &report))
+        const QByteArray override = TunnelProbe::expectedCgroupForTests();
+        const QByteArray expectedCgroup = override.isEmpty() ? TunnelProbe::cgroupForUnit(options.unit) : override;
+        if (TunnelProbe::fetch(QFileInfo(engineSocket(options)).path() + "/" + TunnelProbe::kSocketName,
+                               expectedCgroup, &report))
             sight.probe = TunnelProbe::read(report, sight.lock.ifindex, TunnelProbe::now());
         if (askUnit)
             sight.unit = askUnits(options);
@@ -801,7 +804,8 @@ void RpcBackend::driveAnswered(const DriveState &state) {
     if (!driveUsable()) {
         m_freeBytes = 0;
         m_driveAway = !m_options.downloadMount.isEmpty() && !m_options.configBroken;
-    } else if (m_driveAway && (m_lostUuid.isEmpty() || m_lostUuid == m_drive.uuid)) {
+    } else if (m_driveAway && !m_lostUuid.isEmpty() && m_lostUuid == m_drive.uuid) {
+        // Unknown on either side is not the drive that went.
         m_driveAway = false;
         emit driveReturned(driveName());
     }
@@ -818,62 +822,6 @@ void RpcBackend::releaseDriveWaiters() {
     const auto waiting = std::exchange(m_driveWaiting, {});
     for (const auto &then : waiting)
         then();
-}
-
-// The helper does the work (keeper.h), so it goes on with no window.
-void RpcBackend::eject() {
-    if (const QString busy = ejectingProblem(); !busy.isEmpty())
-        return emit actionFinished("eject", false, busy);
-    const qint64 id = Held::askEject(m_options);
-    if (!id)
-        return emit actionFinished("eject", false, tr("There's no drive to eject"));
-    publishEngine();
-    startKeeper([this, id] {
-        QElapsedTimer since;
-        since.start();
-        watchEject(id, since);
-    });
-}
-
-void RpcBackend::watchEject(qint64 id, const QElapsedTimer &since) {
-    const Prepare::Eject eject = m_store.read().eject;
-    const QString &phase = eject.phase;
-    const bool waiting = eject.id == id && (phase == "asked" || phase == "working");
-    if (waiting && since.elapsed() < (phase == "asked" ? 30000 : 180000)) {
-        QTimer::singleShot(300, this, [this, id, since] { watchEject(id, since); });
-        return;
-    }
-    checkDrive([this, eject, id] {
-        publishEngine();
-        const QString &drive = eject.drive;
-        // What is mounted now decides, not what the helper found a moment ago.
-        const QString mount = Held::driveToEject(m_options);
-        const bool back = !mount.isEmpty() && QFileInfo(mount).fileName() == drive;
-        if (eject.id == id && eject.phase == "done" && !back)
-            return emit actionFinished("eject", true, tr("Safe to unplug %1").arg(drive));
-        QString why;
-        if (eject.id == id && (eject.phase == "done" || eject.phase == "others") && back)
-            why = tr("%1 is mounted again, so don't unplug it").arg(drive);
-        else if (eject.id == id && eject.phase == "others")
-            why = tr("%1 is ejected, but don't unplug it yet: %2 on the same disk is still mounted")
-                      .arg(drive, eject.detail);
-        else if (eject.id == id && eject.phase == "none")
-            why = tr("There's no drive to eject");
-        else if (eject.id == id && eject.phase == "busy")
-            why = tr("%1 is still using %2, so it wasn't ejected").arg(eject.detail, drive);
-        else if (eject.id == id && eject.phase == "stuck")
-            why = tr("Echo couldn't let go of %1, so it wasn't ejected").arg(drive);
-        else if (eject.id == id && eject.phase == "failed")
-            why = tr("%1 wasn't ejected: %2").arg(drive, eject.detail);
-        else
-            why = tr("Echo's helper didn't answer, so %1 wasn't ejected").arg(drive);
-        emit actionFinished("eject", false, why);
-    });
-}
-
-QString RpcBackend::ejectingProblem() const {
-    const Prepare::State state = m_store.read();
-    return state.ejecting() ? tr("Echo is ejecting %1").arg(state.eject.drive) : QString();
 }
 
 void RpcBackend::driveLost() {
@@ -897,9 +845,10 @@ void RpcBackend::stopOnMissingDrive() {
     // Written down before they are stopped, for the helper to resume.
     if (!m_drive.mounted && !m_options.downloadMount.isEmpty() && !comeBack.isEmpty() && !m_options.commandLine)
         m_store.update([&](Prepare::State &state) {
+            // Only a new record is given a drive, and only one that was told.
+            if (!state.drives.contains(m_options.downloadMount))
+                state.drives[m_options.downloadMount].uuid = m_lostUuid;
             Prepare::Lost &lost = state.drives[m_options.downloadMount];
-            if (lost.uuid.isEmpty())
-                lost.uuid = m_lostUuid.isEmpty() ? state.known.value(m_options.downloadMount) : m_lostUuid;
             for (const QString &hash : std::as_const(comeBack))
                 if (!lost.resume.contains(hash))
                     lost.resume << hash;
@@ -913,12 +862,8 @@ QString RpcBackend::driveName() const {
 }
 
 QString RpcBackend::driveProblem() const {
-    if (m_options.configBroken) {
-        if (!m_options.configBackupName.isEmpty())
-            return tr("Echo could not read its settings file, so the broken copy was saved as %1 and defaults are in use")
-                .arg(m_options.configBackupName);
+    if (m_options.configBroken)
         return tr("Echo could not read its settings file, so defaults are in use");
-    }
     if (!m_drive.mounted)
         return tr("The drive %1 isn't connected").arg(driveName());
     return tr("The download folder is missing: %1").arg(m_options.downloadDir);
@@ -1102,7 +1047,6 @@ void RpcBackend::publishEngine() {
     status.driveMounted = m_drive.mounted;
     status.driveName = driveName();
     status.driveRemovable = m_drive.mounted && !m_options.downloadMount.isEmpty() && !m_drive.fixed;
-    status.ejecting = m_store.read().ejecting();
     status.freeBytes = m_freeBytes;
     status.altSpeed = m_altSpeed;
     status.prepareProgress = m_state == Engine::Preparing ? m_prepareProgress : -1;
@@ -1408,6 +1352,8 @@ void RpcBackend::publishSetup() {
     status.applying = m_applying;
     status.applyMessage = m_applyMessage;
     status.lastError = m_setupError;
+    if (m_options.configBroken && status.lastError.isEmpty())
+        status.lastError = driveProblem();
     // What the root side stopped or refused the engine for.
     if (status.lastError.isEmpty() && m_pid <= 0 && !m_lock.reason.isEmpty())
         status.lastError = tr("The engine is stopped: %1").arg(plain(m_lock.reason));

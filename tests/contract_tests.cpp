@@ -357,14 +357,8 @@ private slots:
         session.setup.runSetup("wg0", {}, "/srv/elsewhere", false, {});
         QCOMPARE(setup.size(), 1);
         QVERIFY(!setup.first().at(0).toBool());
-        // A damaged settings file is moved aside to echo-torrent.json.broken on load.
-        if (config == "[") {
-            const auto after = tree(dir.path());
-            QVERIFY(after.contains(dir.filePath("echo-torrent.json.broken")));
-            QCOMPARE(after.value(dir.filePath("echo-torrent.json.broken")), QByteArray("["));
-        } else {
-            QCOMPARE(tree(dir.path()), before);
-        }
+        // A damaged settings file included: it stays where it is.
+        QCOMPARE(tree(dir.path()), before);
     }
 };
 

@@ -15,16 +15,13 @@ commit `004527f8d1e96dd853a041fa56a88f699201ed79`, installed as
 | "Can it run?" | `engine/health.{h,cpp}` |
 | Update checks and installs | `src/updater.{h,cpp}`, the `Updates` QML singleton, `echo-torrent update` |
 | Release signing | `bin/release`, `share/echo-release.pub`; `verifyRelease`/`verifiedSystemFiles` in `src/updater.cpp`; [releasing.md](releasing.md) |
-| Root files after an update | `bin/install-system` records `/etc/echo-torrent/system-revision`; Echo compares it with `lib/echo-torrent/system` |
+| Root files after an update | `echo-lock` installs the root-owned units and rules; Echo compares them against what the package ships |
 
 ## Install
 
-`cmake --install build --prefix ~/.local`, then `bin/install-system` again: the
-unit's `ExecStart` has to change from the system daemon to Echo's engine, and
-the run records which system files are installed. A change to
-`bin/install-system` or `share/system/` makes every installed Echo ask for it
-again.
-`echo-torrent` refuses to treat any other daemon as its engine.
+`cmake --install build --prefix /usr` (or install a package), then enable or
+restart via `echo-lock` as needed. `echo-torrent` refuses to treat any other
+daemon as its engine.
 
 ## For whoever packages it
 
@@ -45,8 +42,9 @@ build switches it uses: `ECHO_TORRENT_PACKAGE_UPDATE` (no self-update),
 
 ## The unit's hardening around the engine
 
-Done in the unit: `TRANSMISSION_WEB_HOME=/nonexistent` (no installed
-Transmission's web page), `SyslogIdentifier=echo-torrent-engine`, and
+Done in the unit: `NoExecPaths=/` (blocks engine RPC script execution),
+`TRANSMISSION_WEB_HOME=/nonexistent` (no installed Transmission's web page),
+`SyslogIdentifier=echo-torrent-engine`, `TimeoutStopSec=60`, and
 `ReadOnlyPaths=` over the engine and app, which are in your own folders.
 
 ## Changes in 4.1.5 that Echo depends on

@@ -19,6 +19,9 @@ PORT=47013
 # Section 6 serves beside section 1's listener, in the same namespace.
 NSPORT=47014
 REAL_HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"
+# The unit can execute only Echo, its engine and /usr/lib. The attempts are made
+# by a Python script, so the probes alone are let run the interpreter too.
+PYTHON="$(realpath /usr/bin/python3)"
 failures=0
 check() { # check "what" command...
   local what="$1"; shift
@@ -75,9 +78,16 @@ probe() {
   done < <(unit_properties "$HOME_DIR")
   # Started as the unit starts the daemon.
   local start=()
-  [[ $mode == hardened ]] && start=("$REPO/build/echo-torrent" confine)
+  if [[ $mode == hardened ]]; then
+    start=("$REPO/build/echo-torrent" confine)
+    args+=(-p "ExecPaths=$PYTHON")
+  else
+    # Unrestricted, the unit sees this test's /media as a whole. Inside the unit
+    # it gets only what the drop-in binds, so the other drive's folder is hidden.
+    args+=(-p "BindPaths=$ECHO_TEST_MEDIA:/media")
+  fi
   sudo systemd-run --quiet --wait --pipe --collect --unit="$UNIT-probe" -p "NetworkNamespacePath=/run/netns/$NS" \
-    -p "BindPaths=$ECHO_TEST_MEDIA:/media" "${args[@]}" -- "${start[@]}" /usr/bin/python3 -I - "$HOME_DIR" "$2" "$3" \
+    "${args[@]}" -- "${start[@]}" /usr/bin/python3 -I - "$HOME_DIR" "$2" "$3" \
     "$REPO/build/echo-torrent" "$VICTIM" "$PORT" "$SIBLING" "$(id -u)" "$REAL_HOME" <"$REPO/tests/system/sandbox_probe.py"
 }
 got() { grep -qx "$1 $2" <<<"$RESULT"; } # name yes|no
@@ -172,7 +182,7 @@ routes_out() {
     esac
     args+=(-p "$line")
   done < <(unit_properties "$HOME_DIR")
-  [[ $mode == hardened ]] && start=("$REPO/build/echo-torrent" confine)
+  [[ $mode == hardened ]] && start=("$REPO/build/echo-torrent" confine) && args+=(-p "ExecPaths=$PYTHON")
   sudo timeout 300 systemd-run --quiet --wait --pipe --collect --unit="$UNIT-routes" "${args[@]}" -- \
     "${start[@]}" /usr/bin/python3 -I - try "$PORT" "$ABSTRACT" "$VICTIM" "$(id -u)" "$REAL_HOME" \
     --local "${labels[@]}" --sockets "${sockets[@]}" <"$ROUTES"
@@ -239,7 +249,7 @@ configure "$DOWNLOADS" "$MOVIES"
 BIN="$HOME_DIR/.local/bin/echo-torrent"
 LIB="$HOME_DIR/.local/lib/echo-torrent"
 OWN=("$BIN" "$LIB/echo-torrent-engine" "$LIB/recipe/version.cmake" "$LIB/recipe/keys/signer.asc"
-  "$LIB/system/bin/install-system" "$LIB/system/share/system/echo-torrent-engine.service.in")
+  "$LIB/system/share/system/echo-lock" "$LIB/system/share/system/echo-torrent-engine@.service")
 fresh_install() {
   rm -rf "${HOME_DIR:?}/.local"
   mkdir -p "$HOME_DIR/.local/bin" "$LIB/recipe/keys" "$LIB/system/bin" "$LIB/system/share/system"
@@ -260,7 +270,7 @@ own_files() {
     esac
     args+=(-p "$line")
   done < <(ECHO_TEST_BINARY="$BIN" unit_properties "$HOME_DIR")
-  [[ $mode == hardened ]] && start=("$BIN" confine)
+  [[ $mode == hardened ]] && start=("$BIN" confine) && args+=(-p "ExecPaths=$PYTHON")
   sudo timeout 60 systemd-run --quiet --wait --pipe --collect --unit="$UNIT-files" "${args[@]}" -- \
     "${start[@]}" /usr/bin/python3 -I - "$HOME_DIR" "${OWN[@]}" <"$REPO/tests/system/sandbox_files.py"
 }
@@ -276,7 +286,16 @@ check "inside the unit, every attempt fails ($(grep -c ' no$' <<<"$RESULT") trie
 grep ' yes$' <<<"$RESULT"
 check "and the files are as they were" test "$(sums)" = "$before"
 (ECHO_TEST_BINARY="$BIN" unit_properties "$HOME_DIR") >"$W/properties"
-check "the unit says so outright" grep -q "^ReadOnlyPaths=.*$BIN.*$LIB" "$W/properties"
+# The shipped template itself, not what the harness makes of it: a read-only
+# system, an empty home, nothing runnable but Echo, and no drop-in or line that
+# opens /usr for writing.
+SHIPPED="$REPO/share/system/echo-torrent-engine@.service"
+says() { grep -qx -- "$1" "$SHIPPED"; }
+check "the unit says the system is read-only" says ProtectSystem=strict
+check "and that home is empty" says ProtectHome=tmpfs
+check "and that nothing runs but Echo and its libraries" says NoExecPaths=/
+check "which are only these" says "ExecPaths=/usr/bin/echo-torrent /usr/lib"
+check "and nothing lets it write under /usr" sh -c '! grep -E "^(ReadWritePaths|BindPaths)=.*/usr" "$1"' sh "$SHIPPED"
 check "and names itself in the log" grep -qx "SyslogIdentifier=echo-torrent-engine" "$W/properties"
 
 echo "failures: $failures"

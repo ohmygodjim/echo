@@ -53,11 +53,20 @@ QString RpcBackend::approvedId(const QString &interface) const {
     return {};
 }
 
+// Not with a damaged settings file: what it would carry over isn't known.
+bool RpcBackend::lockUpdate() const {
+    return m_options.legacy && !m_options.configBroken && !m_options.lockCommand.isEmpty()
+        && QFileInfo::exists(m_options.lockCommand.last());
+}
+
 bool RpcBackend::needsSetup() const {
     if (m_options.configBroken)
         return true;
     if (m_options.legacy)
         return false;
+    // Cut off part way: offered again until it has succeeded, or an engine runs.
+    if (m_options.setupUnfinished && m_pid <= 0)
+        return true;
     if (!m_options.approvalsFile.isEmpty())
         return !QFile::exists(m_options.approvalsFile);
     return !m_lock.valid;
@@ -85,26 +94,44 @@ bool RpcBackend::within(const Folders &folders) const {
         && (!folders.filmsOn || m_options.engineAllowed(folders.films));
 }
 
-// Echo's own settings file, and an engine that reads them at its start.
-bool RpcBackend::saveFolders(const Folders &folders) {
+// Echo's own settings file. "setupUnfinished" stays in it from before the lock
+// step until setup has succeeded, so that a window opened after a cut offers it.
+bool RpcBackend::writeConfig(const Folders &folders, bool unfinished) {
     const QString path = m_options.configDir + "/echo-torrent.json";
+    // The file as it is now, which may have been damaged, or put right, since it
+    // was read.
+    RpcOptions now = m_options;
+    now.readConfig();
     QJsonObject config;
-    QFile old(path);
-    if (old.open(QIODevice::ReadOnly)) {
-        const QJsonDocument document = QJsonDocument::fromJson(old.read(1 << 20));
-        if (!document.isObject())
+    if (QFile old(path); old.open(QIODevice::ReadOnly))
+        config = QJsonDocument::fromJson(old.read(1 << 20)).object();
+    if (now.configBroken) {
+        if (RpcOptions::backupBrokenConfig(m_options.configDir).isEmpty())
             return false;
-        config = document.object();
+        // What is still good in it is kept. A bad folder that isn't set below
+        // would leave it damaged.
+        if (!QDir::isAbsolutePath(config.value("moviesDir").toString()))
+            config.remove("moviesDir");
     }
     config.insert("downloadDir", folders.downloads);
     if (folders.filmsOn)
         config.insert("moviesDir", folders.films);
     config.insert("filmsEnabled", folders.filmsOn);
-    config.remove("mount"); // told by the folder again
+    if (unfinished)
+        config.insert("setupUnfinished", true);
+    else
+        config.remove("setupUnfinished");
+    if (folders.downloads != m_options.downloadDir)
+        config.remove("mount"); // told by the folder again
     QDir().mkpath(m_options.configDir);
     QSaveFile file(path);
     const QByteArray json = QJsonDocument(config).toJson();
-    if (!file.open(QIODevice::WriteOnly) || file.write(json) != json.size() || !file.commit())
+    return file.open(QIODevice::WriteOnly) && file.write(json) == json.size() && file.commit();
+}
+
+// And an engine that reads them at its start.
+bool RpcBackend::saveFolders(const Folders &folders) {
+    if (!writeConfig(folders, false))
         return false;
     m_options.readConfig();
     if (!m_options.unit.isEmpty() && !m_options.keeperCommand.isEmpty() && m_options.keeperCommand.first() == "systemctl")
@@ -210,7 +237,8 @@ void RpcBackend::runRoot(const QStringList &command, const QString &message,
                     return finished(true, {});
                 if (status == QProcess::NormalExit && (code == 126 || code == 127))
                     return finished(false, {}); // no password given
-                finished(false, lastLine(process->readAllStandardError()));
+                const QString detail = lastLine(process->readAllStandardError());
+                finished(false, detail.isEmpty() ? tr("The helper stopped before finishing") : detail);
             });
     process->start(command.first(), command.mid(1));
 }
@@ -223,29 +251,56 @@ void RpcBackend::runSetup(const QString &interface, const QString &, const QStri
     };
     if (m_applying)
         return;
-    if (m_options.lockCommand.isEmpty() || m_options.legacy || !needsSetup())
+    const bool update = lockUpdate();
+    if (!update && (m_options.lockCommand.isEmpty() || m_options.legacy || !needsSetup()))
         return fail(tr("This copy of Echo can't be set up from the window. No system files were changed"));
-    Folders folders{QDir::cleanPath(downloadDir), filmsDir.isEmpty() ? wanted().films : QDir::cleanPath(filmsDir),
-                    filmsEnabled};
+    // An update keeps the folders and films in use, whatever the window holds.
+    const Folders folders = update
+        ? current()
+        : Folders{QDir::cleanPath(downloadDir), filmsDir.isEmpty() ? wanted().films : QDir::cleanPath(filmsDir),
+                  filmsEnabled};
     if (const QString problem = foldersProblem(folders); !problem.isEmpty())
         return fail(problem);
     const QStringList arguments =
         RootSide::setupArguments(interface, folders.downloads, folders.filmsOn, folders.films);
     if (arguments.isEmpty())
         return fail(tr("That isn't an interface name"));
+    // On disk before anything changes: a cut from here on loses neither.
+    const QString path = m_options.configDir + "/echo-torrent.json";
+    QFile config(path);
+    const bool existed = config.exists();
+    const QByteArray before = config.open(QIODevice::ReadOnly) ? config.readAll() : QByteArray();
+    config.close();
+    if (!writeConfig(folders, true))
+        return fail(tr("Couldn't save Echo's settings"));
     m_applyingLock = true;
     runRoot(m_options.lockCommand + arguments, tr("Setting Echo up…"),
-            [this, folders, fail](bool ok, const QString &problem) {
-                if (!ok && problem.isEmpty())
+            [this, folders, fail, path, existed, before](bool ok, const QString &problem) {
+                if (!ok && problem.isEmpty()) {
+                    // Nothing was changed, so neither is the file.
+                    if (QSaveFile file(path); existed && file.open(QIODevice::WriteOnly)) {
+                        file.write(before);
+                        file.commit();
+                    } else if (!existed) {
+                        QFile::remove(path);
+                    }
                     return fail(tr("Setup was not finished. No system files were changed"));
-                if (!ok)
+                }
+                if (!ok) {
+                    m_options.readConfig();
                     return fail(tr("Setup failed: %1").arg(problem));
+                }
                 QDir().mkpath(m_options.engineDir);
-                if (!saveFolders(folders))
+                const bool saved = saveFolders(folders);
+                // The older install is gone now, saved or not.
+                if (m_options.legacy && m_options.reload)
+                    m_options = m_options.reload();
+                if (!saved)
                     return fail(tr("Couldn't save Echo's settings"));
                 m_pick.reset();
                 m_lock = m_options.readRecord();
                 m_options.useLock(m_lock);
+                m_vpn.setOptions(m_options);
                 createEngineSettings(m_options, folders.downloads);
                 emit setupFinished(true, tr("Echo is set up") + identityNote());
                 startEngine();
@@ -260,9 +315,9 @@ void RpcBackend::applyFolders() {
         publishSetup();
         emit foldersFinished(ok, message);
     };
-    if (!m_pick || needsSetup())
+    if (needsSetup() || (!m_pick && !m_options.foldersShut()))
         return say(true, {});
-    const Folders folders = *m_pick;
+    const Folders folders = wanted();
     const auto save = [this, folders, say] {
         if (!saveFolders(folders))
             return say(false, tr("Couldn't save Echo's settings"));
@@ -274,7 +329,8 @@ void RpcBackend::applyFolders() {
     if (within(folders))
         return save();
     if (m_options.lockCommand.isEmpty() || m_options.legacy)
-        return say(false, tr("Click \"Finish update\" in Echo to let the engine into the new folder"));
+        return say(false, lockUpdate() ? tr("Click \"Update lock\" in Echo to let the engine into the new folder")
+                                       : tr("Click \"Finish update\" in Echo to let the engine into the new folder"));
     const QStringList arguments = RootSide::foldersArguments(folders.downloads, folders.filmsOn, folders.films);
     if (arguments.isEmpty())
         return say(false, tr("That folder can't be used"));

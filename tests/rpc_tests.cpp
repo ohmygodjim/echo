@@ -679,6 +679,57 @@ private slots:
         QVERIFY(QFileInfo::exists(dir.filePath("dl/Film/a.mkv")));
     }
 
+    // A running torrent is stopped after its move, and the outcome says both
+    // what stayed behind and whether that stop worked.
+    void saysWhatAMoveLeftBehindAndWhetherItPaused_data() {
+        QTest::addColumn<bool>("stops");
+        QTest::newRow("paused") << true;
+        QTest::newRow("the engine refuses to pause") << false;
+    }
+
+    void saysWhatAMoveLeftBehindAndWhetherItPaused() {
+        QFETCH(bool, stops);
+        QTemporaryDir dir;
+        QVERIFY(makeFile(dir.filePath("dl/Film/a.mkv")));
+        QVERIFY(makeFile(dir.filePath("dl/Film/mine.srt")));
+        const RpcOptions options = throwawayOptions(dir.path());
+        Library library{{done(options.downloadDir, "Film", {"Film/a.mkv"})}};
+        StandIn daemon;
+        daemon.answer = [&](const StandIn::Request &r) {
+            if (r.method == "torrent_set_location") {
+                const QString to = r.params.value("location").toString();
+                QDir().mkpath(to + "/Film");
+                QFile::rename(dir.filePath("dl/Film/a.mkv"), to + "/Film/a.mkv");
+                library.torrents[0].insert("download_dir", to);
+                return StandIn::result(r, {});
+            }
+            if (r.method == "torrent_stop") {
+                if (!stops)
+                    return StandIn::http(QJsonDocument(QJsonObject{{"jsonrpc", "2.0"}, {"id", r.id},
+                                                                   {"error", QJsonObject{{"message", "no"}}}})
+                                             .toJson());
+                library.torrents[0].insert("status", 0);
+                return StandIn::result(r, {});
+            }
+            return library(r);
+        };
+        QVERIFY(daemon.listen(options.socketPath));
+        auto session = connected(options);
+        QTRY_COMPARE(session->torrents.count(), 1);
+        Spy spy(*session);
+        QSignalSpy moved(&session->movies, &Movies::moved);
+        session->movies.move(hash(), "Film");
+        QTRY_COMPARE_WITH_TIMEOUT(spy.actions.size(), 1, 8000);
+        // The files did move, whatever became of the pause.
+        QVERIFY2(spy.ok(), qPrintable(spy.message()));
+        QCOMPARE(moved.size(), 1);
+        QVERIFY(QFileInfo::exists(options.moviesDir + "/Film/a.mkv"));
+        QVERIFY(spy.message().startsWith("Moved to " + options.moviesDir + "/Film"));
+        QVERIFY2(spy.message().contains("stayed in " + options.downloadDir + "/Film"), qPrintable(spy.message()));
+        QCOMPARE(spy.message().contains("may still be seeding"), !stops);
+        QCOMPARE(daemon.count("torrent_start"), 0);
+    }
+
     // The daemon answers success for a rename onto an existing name and moves
     // nothing, so the disk is read again before going on.
     void isNotFooledByARenameThatDidNothing() {
@@ -1589,37 +1640,265 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const QString cfgPath = dir.filePath("echo-torrent.json");
+        const auto contents = [&dir](const QString &name) {
+            QFile file(dir.filePath(name));
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray("(none)");
+        };
 
-        // First corrupt file -> backed up to echo-torrent.json.broken
+        // A copy, beside the file, and never over an earlier one.
         QVERIFY(write(cfgPath, "{bad json 1"));
-        const QString firstBackup = RpcOptions::backupBrokenConfig(dir.path());
-        QCOMPARE(firstBackup, QString("echo-torrent.json.broken"));
-        QVERIFY(QFileInfo::exists(dir.filePath("echo-torrent.json.broken")));
-        QVERIFY(!QFileInfo::exists(cfgPath));
-
-        // Second corrupt file -> backed up to echo-torrent.json.broken.1 without overwriting .broken
+        QCOMPARE(RpcOptions::backupBrokenConfig(dir.path()), QString("echo-torrent.json.broken"));
         QVERIFY(write(cfgPath, "{bad json 2"));
-        const QString secondBackup = RpcOptions::backupBrokenConfig(dir.path());
-        QCOMPARE(secondBackup, QString("echo-torrent.json.broken.1"));
-        QVERIFY(QFileInfo::exists(dir.filePath("echo-torrent.json.broken.1")));
+        QCOMPARE(RpcOptions::backupBrokenConfig(dir.path()), QString("echo-torrent.json.broken.1"));
+        QCOMPARE(contents("echo-torrent.json.broken"), QByteArray("{bad json 1"));
+        QCOMPARE(contents("echo-torrent.json.broken.1"), QByteArray("{bad json 2"));
 
-        QFile f1(dir.filePath("echo-torrent.json.broken"));
-        QVERIFY(f1.open(QIODevice::ReadOnly));
-        QCOMPARE(f1.readAll(), QByteArray("{bad json 1"));
-
-        QFile f2(dir.filePath("echo-torrent.json.broken.1"));
-        QVERIFY(f2.open(QIODevice::ReadOnly));
-        QCOMPARE(f2.readAll(), QByteArray("{bad json 2"));
-
-        // Safe defaults on damaged config via RpcOptions::fromEnvironment()
+        // Loading changes nothing, so whoever looks next is told the same.
         QVERIFY(write(cfgPath, "{bad json 3"));
+        const QStringList before = QDir(dir.path()).entryList(QDir::Files);
         qputenv("ECHO_APP_CONFIG_DIR", dir.path().toUtf8());
-        const RpcOptions options = RpcOptions::fromEnvironment(false);
+        for (const bool commandLine : {true, false, false}) {
+            const RpcOptions options = RpcOptions::fromEnvironment(commandLine);
+            QVERIFY(options.configBroken);
+            QVERIFY(options.configBackupName.isEmpty());
+            QVERIFY(!options.filmsEnabled);
+            QVERIFY(options.filmsOff);
+        }
         qunsetenv("ECHO_APP_CONFIG_DIR");
+        QCOMPARE(contents("echo-torrent.json"), QByteArray("{bad json 3"));
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files), before);
+    }
+
+    // Only setting Echo up again from the window writes over a damaged file,
+    // and a copy of it is kept first.
+    void setupKeepsACopyOfADamagedSettingsFile_data() {
+        QTest::addColumn<QByteArray>("broken");
+        QTest::addColumn<bool>("keepsOtherSettings");
+        QTest::newRow("not JSON") << QByteArray("{\"vpnStateFile\": \"/x\",") << false;
+        QTest::newRow("one bad value")
+            << QByteArray(R"({"vpnStateFile": "/x", "moviesDir": "Films", "mount": 3})") << true;
+    }
+
+    void setupKeepsACopyOfADamagedSettingsFile() {
+        QFETCH(QByteArray, broken);
+        QFETCH(bool, keepsOtherSettings);
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("dl"));
+        QVERIFY(QDir(dir.path()).mkdir("c"));
+        const QString cfgPath = dir.filePath("c/echo-torrent.json");
+        QVERIFY(write(cfgPath, broken));
+        RpcOptions options = throwawayOptions(dir.path());
+        options.readConfig();
         QVERIFY(options.configBroken);
-        QCOMPARE(options.configBackupName, QString("echo-torrent.json.broken.2"));
-        QVERIFY(!options.filmsEnabled);
-        QVERIFY(options.filmsOff);
+        options.lockCommand = {"/usr/bin/true"}; // in the root helper's place
+        options.findDaemon = [](const QString &) { return qint64(0); };
+        auto session = connected(options);
+        QVERIFY(session->setup.needsSetup());
+
+        QSignalSpy setup(&session->setup, &Setup::setupFinished);
+        session->setup.runSetup("wg0", {}, dir.filePath("dl"), false, {});
+        QTRY_COMPARE_WITH_TIMEOUT(setup.size(), 1, 8000);
+        QVERIFY2(setup.first().at(0).toBool(), qPrintable(setup.first().at(1).toString()));
+
+        QFile copy(cfgPath + ".broken");
+        QVERIFY(copy.open(QIODevice::ReadOnly));
+        QCOMPARE(copy.readAll(), broken);
+        QFile saved(cfgPath);
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        const QJsonObject config = QJsonDocument::fromJson(saved.readAll()).object();
+        QCOMPARE(config.value("downloadDir").toString(), dir.filePath("dl"));
+        QCOMPARE(config.value("vpnStateFile").toString(), QString(keepsOtherSettings ? "/x" : ""));
+        RpcOptions after = options;
+        after.readConfig();
+        QVERIFY(!after.configBroken);
+    }
+
+    // An install of 0.1.3: its lock in place, settings without the films switch.
+    // Its options, with a script in the root helper's place.
+    static RpcOptions olderInstall(const QTemporaryDir &dir, const QByteArray &helper) {
+        QDir(dir.path()).mkdir("dl");
+        QDir(dir.path()).mkdir("c");
+        write(dir.filePath("c/echo-torrent.json"),
+              QJsonDocument(QJsonObject{{"downloadDir", dir.filePath("dl")}, {"moviesDir", dir.filePath("Films")},
+                                        {"mount", ""}, {"vpnStateFile", "/x"}})
+                  .toJson());
+        write(dir.filePath("helper"), "#!/bin/sh\necho \"$*\" >>'" + dir.filePath("asked").toUtf8() + "'\n"
+                                          + helper + "\n");
+        QFile::setPermissions(dir.filePath("helper"), QFileDevice::ReadOwner | QFileDevice::ExeOwner);
+        RpcOptions options = throwawayOptions(dir.path());
+        options.legacy = true;
+        options.readConfig();
+        options.lockCommand = {dir.filePath("helper")};
+        options.findDaemon = [](const QString &) { return qint64(0); };
+        return options;
+    }
+
+    static QByteArray contents(const QString &path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    }
+
+    void offersToUpdateAnOlderLockAndDoesNothingByItself() {
+        QTemporaryDir dir;
+        const RpcOptions options = olderInstall(dir, "exit 0");
+        const QByteArray before = contents(dir.filePath("c/echo-torrent.json"));
+        auto session = connected(options);
+        QVERIFY(session->setup.lockUpdate());
+        // Offered only: the window keeps working as it did.
+        QVERIFY(!session->setup.needsSetup());
+        QVERIFY(session->setup.filmsEnabled());
+        QVERIFY(!QFileInfo::exists(dir.filePath("asked")));
+        QCOMPARE(contents(dir.filePath("c/echo-torrent.json")), before);
+
+        // Not without the helper, and not on a 1.0 install.
+        RpcOptions without = options;
+        without.lockCommand = {"pkexec", dir.filePath("nowhere")};
+        QVERIFY(!connected(without)->setup.lockUpdate());
+        RpcOptions current = options;
+        current.legacy = false;
+        QVERIFY(!connected(current)->setup.lockUpdate());
+
+        // Found on such an install: the helper, and otherwise its own names.
+        RpcOptions found;
+        found.legacy = true;
+        found.useRootSide("demo", 1000);
+        QCOMPARE(found.lockCommand, (QStringList{"pkexec", "/usr/lib/echo-torrent/echo-lock"}));
+        QVERIFY(found.unit.isEmpty() && found.approvalsFile.isEmpty());
+    }
+
+    void keepsTheOlderInstallWhenTheUpdateFails_data() {
+        QTest::addColumn<QByteArray>("helper");
+        QTest::addColumn<QString>("said");
+        QTest::newRow("the helper says why")
+            << QByteArray("echo 'echo-lock: the watcher did not start' >&2; exit 1")
+            << "Setup failed: the watcher did not start";
+        QTest::newRow("no password") << QByteArray("exit 126")
+                                     << "Setup was not finished. No system files were changed";
+    }
+
+    void keepsTheOlderInstallWhenTheUpdateFails() {
+        QFETCH(QByteArray, helper);
+        QFETCH(QString, said);
+        QTemporaryDir dir;
+        RpcOptions options = olderInstall(dir, helper);
+        bool reloaded = false;
+        options.reload = [&reloaded, options] {
+            reloaded = true;
+            return options;
+        };
+        const QByteArray before = contents(dir.filePath("c/echo-torrent.json"));
+        auto session = connected(options);
+        QSignalSpy setup(&session->setup, &Setup::setupFinished);
+        session->setup.runSetup("wg0", {}, dir.filePath("dl"), true, {});
+        QTRY_COMPARE_WITH_TIMEOUT(setup.size(), 1, 8000);
+        QVERIFY(!setup.first().at(0).toBool());
+        QCOMPARE(session->setup.lastError(), said);
+        QVERIFY(session->setup.lockUpdate());
+        QVERIFY(!session->setup.needsSetup());
+        QVERIFY(!reloaded);
+        // A helper that failed may have changed something: films are kept on and
+        // setup is recorded as unfinished. Without a password nothing was.
+        if (said.startsWith("Setup failed")) {
+            const QJsonObject config =
+                QJsonDocument::fromJson(contents(dir.filePath("c/echo-torrent.json"))).object();
+            QCOMPARE(config.value("filmsEnabled"), QJsonValue(true));
+            QCOMPARE(config.value("setupUnfinished"), QJsonValue(true));
+            QCOMPARE(config.value("vpnStateFile").toString(), QString("/x"));
+        } else {
+            QCOMPARE(contents(dir.filePath("c/echo-torrent.json")), before);
+        }
+        QVERIFY(!QFileInfo::exists(options.settingsFile()) || !contents(options.settingsFile()).isEmpty());
+    }
+
+    // Cut anywhere in the lock step, what was carried over is on disk already.
+    void savesTheSettingsBeforeTheLockStep() {
+        QTemporaryDir dir;
+        const RpcOptions options = olderInstall(
+            dir, "cp '" + dir.filePath("c/echo-torrent.json").toUtf8() + "' '" + dir.filePath("seen").toUtf8()
+                     + "'; kill -KILL $$");
+        auto session = connected(options);
+        QSignalSpy setup(&session->setup, &Setup::setupFinished);
+        session->setup.runSetup("wg0", {}, dir.filePath("dl"), true, {});
+        QTRY_COMPARE_WITH_TIMEOUT(setup.size(), 1, 8000);
+        const QJsonObject seen = QJsonDocument::fromJson(contents(dir.filePath("seen"))).object();
+        QCOMPARE(seen.value("filmsEnabled"), QJsonValue(true));
+        QCOMPARE(seen.value("setupUnfinished"), QJsonValue(true));
+        QCOMPARE(seen.value("moviesDir").toString(), dir.filePath("Films"));
+    }
+
+    // A helper killed without stderr is not a user cancel: keep the settings on disk.
+    void interruptedSetupKeepsConfigWhenHelperStopsSilently() {
+        QTemporaryDir dir;
+        const RpcOptions options = olderInstall(dir, "kill -KILL $$");
+        auto session = connected(options);
+        QSignalSpy setup(&session->setup, &Setup::setupFinished);
+        session->setup.runSetup("wg0", {}, dir.filePath("dl"), true, {});
+        QTRY_COMPARE_WITH_TIMEOUT(setup.size(), 1, 8000);
+        QVERIFY(!setup.first().at(0).toBool());
+        const QString error = setup.first().at(1).toString();
+        QVERIFY(!error.isEmpty());
+        QVERIFY(!error.contains("No system files were changed"));
+        const QJsonObject config =
+            QJsonDocument::fromJson(contents(dir.filePath("c/echo-torrent.json"))).object();
+        QCOMPARE(config.value("filmsEnabled"), QJsonValue(true));
+        QCOMPARE(config.value("setupUnfinished"), QJsonValue(true));
+    }
+
+    // Opened again after such a cut: the old engine is gone, the approval there.
+    void offersToFinishAnInterruptedSetup() {
+        QTemporaryDir dir;
+        RpcOptions options = olderInstall(dir, "exit 0");
+        options.legacy = false;
+        options.approvalsFile = dir.filePath("vpn.json");
+        QVERIFY(write(options.approvalsFile, "{}"));
+        QVERIFY(write(dir.filePath("c/echo-torrent.json"),
+                      QJsonDocument(QJsonObject{{"downloadDir", dir.filePath("dl")},
+                                                {"moviesDir", dir.filePath("Films")},
+                                                {"filmsEnabled", true},
+                                                {"setupUnfinished", true}})
+                          .toJson()));
+        options.readConfig();
+        auto session = connected(options);
+        QVERIFY(session->setup.needsSetup());
+        QVERIFY(session->setup.filmsEnabled());
+        QSignalSpy setup(&session->setup, &Setup::setupFinished);
+        session->setup.runSetup("wg0", {}, dir.filePath("dl"), true, dir.filePath("Films"));
+        QTRY_COMPARE_WITH_TIMEOUT(setup.size(), 1, 8000);
+        QVERIFY2(setup.first().at(0).toBool(), qPrintable(setup.first().at(1).toString()));
+        QVERIFY(!session->setup.needsSetup());
+        QVERIFY(!contents(dir.filePath("c/echo-torrent.json")).contains("setupUnfinished"));
+    }
+
+    void carriesTheOlderSettingsIntoTheNewLock() {
+        QTemporaryDir dir;
+        RpcOptions options = olderInstall(dir, "exit 0");
+        options.reload = [options] {
+            RpcOptions anew = options;
+            anew.legacy = false;
+            anew.readConfig();
+            return anew;
+        };
+        auto session = connected(options);
+        QSignalSpy setup(&session->setup, &Setup::setupFinished);
+        QSignalSpy changed(&session->setup, &Setup::changed);
+        // Whatever the window passes, the folders and films are the ones in use.
+        session->setup.runSetup("wg0", {}, "/srv/elsewhere", false, {});
+        QTRY_COMPARE_WITH_TIMEOUT(setup.size(), 1, 8000);
+        QVERIFY2(setup.first().at(0).toBool(), qPrintable(setup.first().at(1).toString()));
+        QCOMPARE(contents(dir.filePath("asked")),
+                 QString("setup --interface=wg0 --downloads=%1 --films=%2\n")
+                     .arg(dir.filePath("dl"), dir.filePath("Films"))
+                     .toUtf8());
+        QVERIFY(!session->setup.lockUpdate());
+        QVERIFY(!changed.isEmpty());
+
+        const QJsonObject config = QJsonDocument::fromJson(contents(dir.filePath("c/echo-torrent.json"))).object();
+        QCOMPARE(config.value("downloadDir").toString(), dir.filePath("dl"));
+        QCOMPARE(config.value("moviesDir").toString(), dir.filePath("Films"));
+        QCOMPARE(config.value("filmsEnabled"), QJsonValue(true)); // absent would now mean off
+        QCOMPARE(config.value("mount"), QJsonValue(""));
+        QCOMPARE(config.value("vpnStateFile").toString(), QString("/x"));
+        QVERIFY(session->setup.filmsEnabled());
     }
 
     void diskFullErrorMapping() {
@@ -1651,6 +1930,49 @@ private slots:
         QTRY_COMPARE(session->torrents.count(), 1);
         QCOMPARE(session->torrents.at(0).value("errorText").toString(),
                  QStringLiteral("Drive is full — free space, then resume"));
+    }
+
+    void applyFoldersAllowsShutFoldersWithoutAPick() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("dl"));
+        QVERIFY(QDir(dir.path()).mkdir("Films"));
+        QVERIFY(QDir(dir.path()).mkdir("c"));
+        QVERIFY(QDir(dir.path()).mkdir("old"));
+        const QString dl = dir.filePath("dl");
+        const QString films = dir.filePath("Films");
+        const QString allowed = dir.filePath("folders.json");
+        const QString approvals = dir.filePath("approvals.json");
+        QVERIFY(write(dir.filePath("c/echo-torrent.json"),
+                      QJsonDocument(QJsonObject{{"downloadDir", dl}, {"moviesDir", films}, {"filmsEnabled", true},
+                                                {"mount", ""}})
+                          .toJson()));
+        QVERIFY(write(allowed, QJsonDocument(QJsonObject{{"writable", QJsonArray{dir.filePath("old")}}}).toJson()));
+        QVERIFY(write(approvals, "{\"approved\":[]}"));
+        const QByteArray allowJson =
+            QJsonDocument(QJsonObject{{"writable", QJsonArray{dl, films}}}).toJson(QJsonDocument::Compact);
+        const QString helper = dir.filePath("helper");
+        QVERIFY(write(helper, "#!/bin/sh\necho \"$*\" >>'" + dir.filePath("asked").toUtf8() + "'\n"
+                                  + "printf '%s' '" + allowJson + "' >'" + allowed.toUtf8() + "'\nexit 0\n"));
+        QVERIFY(QFile::setPermissions(helper, QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+
+        RpcOptions options = throwawayOptions(dir.path());
+        options.legacy = false;
+        options.allowedFile = allowed;
+        options.approvalsFile = approvals;
+        options.lockCommand = {helper};
+        options.findDaemon = [](const QString &) { return qint64(0); };
+        options.readConfig();
+        QVERIFY(options.foldersShut());
+
+        auto session = connected(options);
+        QVERIFY(!session->setup.needsSetup());
+        QSignalSpy finished(&session->setup, &Setup::foldersFinished);
+        session->setup.applyFolders();
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 8000);
+        QVERIFY2(finished.first().at(0).toBool(), qPrintable(finished.first().at(1).toString()));
+        QCOMPARE(contents(dir.filePath("asked")),
+                 QString("folders --downloads=%1 --films=%2\n").arg(dl, films).toUtf8());
+        QVERIFY(!options.foldersShut());
     }
 };
 

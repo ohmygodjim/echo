@@ -6,15 +6,23 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QNetworkDatagram>
 #include <QProcess>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QUdpSocket>
 #include <QtTest>
 
 #include <atomic>
+#include <cstring>
+#include <thread>
 
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "fixtures.h"
@@ -73,6 +81,54 @@ QString script(const QTemporaryDir &dir, const QString &name, const QByteArray &
 }
 
 const QByteArray kInvocation = "0123456789abcdef0123456789abcdef";
+
+class ProbeSocketServer {
+public:
+    ~ProbeSocketServer() {
+        m_stop.store(true);
+        if (m_thread.joinable())
+            m_thread.join();
+        if (m_listenFd >= 0)
+            ::close(m_listenFd);
+        if (!m_path.isEmpty())
+            ::unlink(m_path.constData());
+    }
+
+    bool listen(const QString &path, const QByteArray &payload) {
+        m_path = QFile::encodeName(path);
+        ::unlink(m_path.constData());
+        m_listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (m_listenFd < 0)
+            return false;
+        sockaddr_un addr{};
+        if (size_t(m_path.size()) >= sizeof addr.sun_path)
+            return false;
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, m_path.constData(), size_t(m_path.size()) + 1);
+        if (::bind(m_listenFd, reinterpret_cast<const sockaddr *>(&addr), sizeof addr) != 0
+            || ::listen(m_listenFd, 8) != 0)
+            return false;
+        m_thread = std::thread([this, payload] {
+            while (!m_stop.load()) {
+                pollfd pfd{m_listenFd, POLLIN, 0};
+                if (::poll(&pfd, 1, 50) <= 0)
+                    continue;
+                const int fd = ::accept4(m_listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (fd < 0)
+                    continue;
+                (void)::send(fd, payload.constData(), size_t(payload.size()), MSG_NOSIGNAL);
+                ::close(fd);
+            }
+        });
+        return true;
+    }
+
+private:
+    QByteArray m_path;
+    int m_listenFd = -1;
+    std::atomic_bool m_stop{false};
+    std::thread m_thread;
+};
 
 } // namespace
 
@@ -496,10 +552,14 @@ private slots:
                 record.insert("table", broken != "no table");
             QVERIFY(write(options.tunnelRecord, QJsonDocument(record).toJson()));
         }
-        if (broken != "probe missing")
-            QVERIFY(write(dir.filePath("probe.json"),
-                          TunnelProbe::report(1, broken != "probe failed",
-                                              TunnelProbe::now() - (broken == "probe stale" ? 600 : 0))));
+        TunnelProbe::setExpectedCgroupForTests(TunnelProbe::ownCgroup());
+        const auto resetCgroup = qScopeGuard([] { TunnelProbe::setExpectedCgroupForTests({}); });
+        ProbeSocketServer probeServer;
+        if (broken != "probe missing") {
+            const QByteArray payload = TunnelProbe::report(
+                1, broken != "probe failed", TunnelProbe::now() - (broken == "probe stale" ? 600 : 0));
+            QVERIFY(probeServer.listen(dir.filePath(TunnelProbe::kSocketName), payload));
+        }
         StandIn daemon;
         daemon.answer = [](const StandIn::Request &r) {
             if (r.method == "session_get")
@@ -515,6 +575,62 @@ private slots:
         QTest::qWait(300); // and stays
         QCOMPARE(session.vpn.lockState(), state);
         QCOMPARE(session.vpn.statusText().startsWith("Protected"), false);
+    }
+
+    void probeSocketRejectsWrongCgroup() {
+        QTemporaryDir dir("/tmp/echo-probe-XXXXXX");
+        QVERIFY(dir.isValid());
+        const QString sockPath = dir.filePath(TunnelProbe::kSocketName);
+        const QByteArray payload = TunnelProbe::report(1, true, TunnelProbe::now());
+        ProbeSocketServer server;
+        QVERIFY(server.listen(sockPath, payload));
+
+        const QByteArray wrongCgroup = "0::/system.slice/echo-torrent-engine@other.service";
+        QByteArray fetched;
+        QVERIFY(!TunnelProbe::fetch(sockPath, wrongCgroup, &fetched));
+        QVERIFY(fetched.isEmpty());
+
+        const QByteArray own = TunnelProbe::ownCgroup();
+        QVERIFY(!own.isEmpty());
+        QVERIFY(TunnelProbe::fetch(sockPath, own, &fetched));
+        QCOMPARE(fetched, payload);
+
+        QVERIFY(QDir(dir.path()).mkdir("dl"));
+        RpcOptions options = throwawayOptions(dir.path());
+        options.unit = "echo-torrent-engine@other.service";
+        options.findDaemon = [](const QString &) { return qint64(::getpid()); };
+        options.snapshot = [] {
+            VpnDetect::Snapshot snapshot;
+            VpnDetect::Link link;
+            link.index = 1;
+            link.name = "lo";
+            link.kind = "wireguard";
+            link.up = true;
+            link.v4 << "127.0.0.1";
+            snapshot.links << link;
+            snapshot.v4 << VpnDetect::Route{true, 1};
+            snapshot.valid = true;
+            return snapshot;
+        };
+        options.unitState = [] {
+            RootSide::UnitState unit;
+            unit.known = true;
+            unit.mainPid = ::getpid();
+            unit.invocation = QString::fromLatin1(kInvocation);
+            unit.restriction = "lo";
+            unit.watching = true;
+            return unit;
+        };
+        options.tunnelRecord = dir.filePath("tunnel.json");
+        QJsonObject record{{"schema", 1}, {"name", "lo"}, {"kind", "wireguard"}, {"ifindex", 1},
+                           {"v4", "127.0.0.1"}, {"state", "locked"}, {"table", true},
+                           {"invocation", QString::fromLatin1(kInvocation)}};
+        QVERIFY(write(options.tunnelRecord, QJsonDocument(record).toJson()));
+
+        TunnelProbe::setExpectedCgroupForTests(wrongCgroup);
+        const auto resetCgroup = qScopeGuard([] { TunnelProbe::setExpectedCgroupForTests({}); });
+        const RpcBackend::Sight sight = RpcBackend::see(options, 51415, ::getpid(), 0, true);
+        QCOMPARE(sight.probe, Lock::Check::Unknown);
     }
 
     // With nothing locked the one usable tunnel is offered picked, and nothing
@@ -539,6 +655,32 @@ private slots:
         QVERIFY(found.value("usable").toBool() && found.value("carriesPublicRoute").toBool());
         QVERIFY(!found.value("approved").toBool());
         QCOMPARE(session.vpn.validateInterface("nordlynx-gone"), QString());
+    }
+
+    void probeSocketResponsiveDuringSilentDns() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QFile ifFile(dir.filePath("vpn-ifindex"));
+        QVERIFY(ifFile.open(QIODevice::WriteOnly));
+        ifFile.write("1\n"); // loopback: DNS query goes unanswered / fails silently
+        ifFile.close();
+
+        const QByteArray cgroup = TunnelProbe::ownCgroup();
+        if (cgroup.isEmpty())
+            QSKIP("no cgroup v2 line available");
+
+        TunnelProbe::startBeside(dir.path().toUtf8());
+        const QString sockPath = dir.filePath(TunnelProbe::kSocketName);
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sockPath), 2000);
+
+        // Even while the prober is waiting on a silent DNS attempt, fetch() must
+        // return quickly instead of blocking on the DNS timeout.
+        QElapsedTimer timer;
+        timer.start();
+        QByteArray out;
+        TunnelProbe::fetch(sockPath, cgroup, &out);
+        const qint64 elapsedMs = timer.elapsed();
+        QVERIFY2(elapsedMs < 300, qPrintable(QString("fetch() blocked for %1 ms").arg(elapsedMs)));
     }
 
     // The same, on a kernel of its own: run again inside a user and network

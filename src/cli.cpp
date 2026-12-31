@@ -40,7 +40,6 @@ QString usage() {
            "echo-torrent status [--json]                    print the state as JSON\n"
            "echo-torrent pause HASH | resume HASH           pause or resume one torrent\n"
            "echo-torrent pause-all | resume-all             pause or resume everything\n"
-           "echo-torrent eject                              pause what is on the drive and unmount it\n"
            "echo-torrent self-test                          from the engine's unit: is it really shut in?\n"
            "echo-torrent engine-check                       say whether the engine may be started\n"
            "echo-torrent prepare                            the helper its service runs\n"
@@ -77,8 +76,6 @@ Command parseCommandLine(const QStringList &arguments, const QString &directory)
         command.kind = Command::PauseAll;
     else if (first == "resume-all")
         command.kind = Command::ResumeAll;
-    else if (first == "eject" || first == "release-drive")
-        command.kind = Command::Eject;
     else {
         if (first == "open")
             rest = arguments.mid(1);
@@ -141,7 +138,6 @@ QJsonObject statusJson(const Session &session) {
             {"driveMounted", session.engine.driveMounted()},
             {"driveName", session.engine.driveName()},
             {"driveRemovable", session.engine.driveRemovable()},
-            {"ejecting", session.engine.ejecting()},
             {"down", session.engine.downRate()},
             {"up", session.engine.upRate()},
             {"active", active},
@@ -247,12 +243,10 @@ int runCommand(const Command &command, Session &session, QTextStream &out, QText
     case Command::Resume: session.torrents.resume(command.hash); break;
     case Command::PauseAll: session.engine.pauseAll(); break;
     case Command::ResumeAll: session.engine.resumeAll(); break;
-    case Command::Eject: session.engine.eject(); break;
     default: return 1;
     }
     if (!finished) {
-        // An eject may have the engine to restart and a slow drive to flush.
-        timeout.start(command.kind == Command::Eject ? std::max(timeoutMs, 200000) : timeoutMs);
+        timeout.start(timeoutMs);
         loop.exec();
     }
     if (!finished)

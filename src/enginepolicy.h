@@ -28,8 +28,8 @@ constexpr int kPeerPort = 51415;
 constexpr int kPreallocation = 1;
 
 // The daemon's unit lets it use this interface only, decided when
-// it starts, so it is restarted whenever the tunnel comes back: by
-// NetworkManager (share/system/90-echo-torrent-engine), not by the window.
+// it starts; echo-torrent-watch.service reconciles the lock and stops
+// the engine if the tunnel drops or can't be verified.
 
 // The settings.json written before the daemon's first run. Keys are spelled as
 // 4.1.4 writes them back, so no setting ever exists twice.

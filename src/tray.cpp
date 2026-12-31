@@ -163,7 +163,6 @@ bool EchoTray::applyStatusJson(const QJsonObject &json) {
 
     m_driveMounted = json.value(QStringLiteral("driveMounted")).toBool(false);
     m_driveRemovable = json.value(QStringLiteral("driveRemovable")).toBool(false);
-    m_ejecting = json.value(QStringLiteral("ejecting")).toBool(false);
     m_driveName = json.value(QStringLiteral("driveName")).toString();
 
     m_down = json.value(QStringLiteral("down")).toInteger(0);
@@ -203,13 +202,8 @@ void EchoTray::updateDerivedState() {
     m_iconCrossed = !m_engineRunning || !vpnSafe;
 
     const bool driveMissing = m_driveRemovable && !m_driveMounted;
-    m_canBulkToggle = m_engineRunning && vpnSafe && !driveMissing && !m_ejecting;
+    m_canBulkToggle = m_engineRunning && vpnSafe && !driveMissing;
     m_bulkActionLabel = (m_active > 0) ? QStringLiteral("Pause All") : QStringLiteral("Resume All");
-
-    m_canEject = m_driveRemovable && m_driveMounted && !m_ejecting;
-    m_ejectLabel = m_driveName.isEmpty()
-        ? QStringLiteral("Eject Drive")
-        : QStringLiteral("Eject %1").arg(m_driveName);
 
     if (!m_engineRunning) {
         const QString engineNote = m_engineText.isEmpty() ? QStringLiteral("Engine Stopped") : m_engineText;
@@ -230,9 +224,7 @@ void EchoTray::updateDerivedState() {
     if (m_engineRunning) {
         lines << QStringLiteral("VPN: %1").arg(m_vpnLabel);
         if (m_driveRemovable) {
-            if (m_ejecting)
-                lines << QStringLiteral("Drive: Ejecting...");
-            else if (m_driveMounted)
+            if (m_driveMounted)
                 lines << QStringLiteral("Drive: %1").arg(m_driveName.isEmpty() ? QStringLiteral("Mounted") : m_driveName);
             else
                 lines << QStringLiteral("Drive: Not mounted");
@@ -242,7 +234,7 @@ void EchoTray::updateDerivedState() {
     }
     m_tooltipText = lines.join(QLatin1Char('\n'));
 
-    const bool isActive = m_active > 0 || m_down > 0 || m_up > 0 || m_ejecting || m_pendingApply;
+    const bool isActive = m_active > 0 || m_down > 0 || m_up > 0 || m_pendingApply;
     m_pollIntervalMs = isActive ? kFastPollMs : kIdlePollMs;
     if (m_pollTimer.isActive() && m_pollTimer.interval() != m_pollIntervalMs)
         m_pollTimer.setInterval(m_pollIntervalMs);
@@ -331,7 +323,6 @@ int EchoTray::runStandalone(int &argc, char **argv) {
 
     QAction *openAction = menu.addAction(QStringLiteral("Open Echo"));
     QAction *bulkAction = menu.addAction(tray.bulkActionLabel());
-    QAction *ejectAction = menu.addAction(tray.ejectLabel());
     menu.addSeparator();
     QAction *quitAction = menu.addAction(QStringLiteral("Quit"));
 
@@ -358,9 +349,6 @@ int EchoTray::runStandalone(int &argc, char **argv) {
         bulkAction->setText(tray.bulkActionLabel());
         bulkAction->setVisible(tray.canBulkToggle());
         bulkAction->setEnabled(tray.canBulkToggle());
-        ejectAction->setText(tray.ejectLabel());
-        ejectAction->setVisible(tray.canEject());
-        ejectAction->setEnabled(tray.canEject());
     };
 
     QObject::connect(&themeWatcher, &PortalThemeWatcher::lightModeChanged, &menu, [&](bool light) {
@@ -372,7 +360,6 @@ int EchoTray::runStandalone(int &argc, char **argv) {
     QObject::connect(bulkAction, &QAction::triggered, &tray, [&]() {
         tray.runAction({tray.activeCount() > 0 ? QStringLiteral("pause-all") : QStringLiteral("resume-all")});
     });
-    QObject::connect(ejectAction, &QAction::triggered, &tray, [&]() { tray.runAction({QStringLiteral("eject")}); });
     QObject::connect(quitAction, &QAction::triggered, &app, &QCoreApplication::quit);
     QObject::connect(&icon, &QSystemTrayIcon::activated, &tray, [&](QSystemTrayIcon::ActivationReason reason) {
         if (reason == QSystemTrayIcon::Trigger)

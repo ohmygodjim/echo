@@ -1,5 +1,41 @@
 # Changes
 
+## 1.1.0 — 2026-12-31
+
+- **No Eject button:** Unmount or eject a drive from the file manager or the
+  system menu. Echo pauses what is on it, lets go within seconds and resumes
+  when the same drive returns. `echo-torrent eject` is gone, as is `ejecting`
+  from `echo-torrent status --json`.
+- **Security & VPN lock:** Replaced file-based probe reads with an unforgeable
+  `probe.sock` checked via `SO_PEERCRED`, `SO_PEERPIDFD`, and
+  `/proc/<pid>/cgroup` (with non-blocking DNS polling), added `NoExecPaths=/`
+  to block engine RPC script execution, mounted `/dev/shm` `noexec` in
+  `echo-torrent-engine@.service` so binaries placed in shared memory cannot
+  execute under `NoExecPaths=/`, fixed an unbound `saved` variable error when
+  `echo-lock watch` stops, recorded drives by filesystem UUID rather than device
+  path so replugged drives reliably resume, lowered `echo-lock watch` CPU usage
+  by ~75% with child-tracked hang cutoff (`cut_off`), moved to per-user lock
+  files, and raised the engine stop timeout to 60 s for slow drives while
+  keeping nftables isolation immediate.
+- **Upgrading from 0.1.3:** Added an in-app **Update lock** flow that keeps
+  torrents, folders, and settings; fail-closed `echo-lock setup` migration with
+  unit mutual exclusion (`Conflicts=` + `After=`) and legacy
+  `inet echo_torrent` nftables cleanup; plus Arch package warnings for leftover
+  `~/.local` 0.1.3 copies.
+- **App, packaging & cleanup:** Added leftover-file warnings and stop-failure
+  reporting when moving a torrent (staying paused), non-destructive handling and
+  backup-on-save for damaged settings, targeted full-drive resume, removed
+  obsolete 0.x lock/dispatcher/install scripts, fail-closed `bin/remove-system`,
+  full `/usr` `bin/uninstall`, `daemon-reload` + `BindsTo`-safe Arch
+  `post_upgrade`, synced `.SRCINFO`, README `/usr` source install/uninstall
+  docs, corrected 1.0.0 changelog date (`2026-12-27`), and CI fixes.
+- **Drive identity & btrfs fixes:** Never match drives with unknown identity,
+  detect btrfs subvolumes properly, and hold queued jobs if a different drive is
+  swapped in at the same path.
+- **Setup & upgrade polish:** Keep film settings when recovering from an
+  interrupted setup, simplify the 0.1.3 "Update lock" window, and fix upgrade
+  instructions in the Arch package.
+
 ## 1.0.1 — 2026-12-30
 
 - **Move stops seeding:** Renamed "Move & Keep Seeding" to "Move"; moving a
@@ -10,7 +46,7 @@
 - **Bolder bar widget glyph:** Raised idle/seeding glyph opacity and increased
   arc/alert stroke widths for better legibility in the top bar.
 
-## 1.0.0 — Unreleased
+## 1.0.0 — 2026-12-27
 
 Echo 1.0 widens Echo from a single-setup Omarchy app to a general Linux torrent
 app with first-run setup, a layered VPN and firewall lock, and desktop-independent

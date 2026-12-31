@@ -15,6 +15,10 @@ ConditionPathExists=/etc/echo-torrent/%i/vpn.json
 After=network-online.target nftables.service echo-torrent-watch.service
 # Stops with the watcher, however it ends: no engine without one.
 BindsTo=echo-torrent-watch.service
+# An older Echo's engine uses the same torrent list: never both at once. After=
+# too, or its stop could still be under way as this one starts.
+Conflicts=echo-torrent-engine.service
+After=echo-torrent-engine.service
 
 [Service]
 User=%i
@@ -24,6 +28,18 @@ Slice=system.slice
 # through its own socket, which answers root alone.
 BindReadOnlyPaths=/run/systemd/system /run/systemd/private
 RestrictNetworkInterfaces=echo-none-never-exists
+# Nothing runs in here but Echo and its engine: not a script named over the
+# engine's socket, from the downloads or anywhere else. /usr/lib stays for the
+# libraries and their loader (a noexec mount won't map them either), but for
+# where it holds a shell or systemd's own programs. The `+` lines below are not
+# held to this.
+NoExecPaths=/
+ExecPaths=/usr/bin/echo-torrent /usr/lib
+NoExecPaths=-/usr/lib/initcpio -/usr/lib/systemd
+# `/` above doesn't reach what the unit mounts for itself (TemporaryFileSystem=,
+# PrivateDevices=): those are named. Still not covered: what is mounted below an
+# allowed folder after the engine has started arrives as the system has it.
+NoExecPaths=-/dev/shm -/dev/hugepages
 # In this order: the kernel really has the restriction above (nothing leaves),
 # then root checks the tunnel and loads the table, then Echo checks the
 # settings. Any failing means no engine.
@@ -45,7 +61,10 @@ RuntimeDirectory=echo-torrent-engine/%i
 RuntimeDirectoryMode=0700
 Restart=on-failure
 RestartSec=30
-TimeoutStopSec=15
+# The engine gives itself 15 seconds to write what it holds, save its place and
+# tell its trackers: killed at that same moment, a slow drive cost it some of
+# this. The lock doesn't wait for it: it shuts the table first (echo-lock).
+TimeoutStopSec=60
 
 # The daemon reads what strangers send, so it is shown next to nothing. Home,
 # /run, /tmp and the drive folders are empty but for what the drop-ins bind in,

@@ -24,6 +24,10 @@ HOST_INDEX="$(ip -o link show surfshark0 | cut -d: -f1)"
 private_media() {
   [[ -z ${ECHO_TEST_MEDIA:-} ]] || return 0
   mkdir -p "$T/media"
+  mountpoint -q "$T/media" || { sudo mount --bind "$T/media" "$T/media" && sudo mount --make-shared "$T/media"; } || return 1
+  # /run/netns has to be mounted before this mount namespace is left, or what is
+  # made in it (the test's namespace) is missing for systemd: on a fresh boot.
+  sudo ip netns add "$NS" && sudo ip netns del "$NS" || return 1
   exec sudo unshare -m --propagation unchanged sh -c '
     media=$1 uid=$2 gid=$3; shift 3
     mount --make-slave / && mount --rbind "$media" /media || exit 1
@@ -33,12 +37,20 @@ private_media() {
     ECHO_TEST_DIR="$T" ECHO_TEST_NS="$NS" ECHO_TEST_UNIT="$UNIT" ECHO_TEST_DM="${ECHO_TEST_DM:-echo-test-yank}" bash "$(realpath "$0")"
 }
 
+unmount_private_media() {
+  local media="${ECHO_TEST_MEDIA:-$T/media}"
+  if mountpoint -q "$media" 2>/dev/null; then
+    sudo umount -l "$media" 2>/dev/null || true
+  fi
+}
+
 ns() { sudo ip netns exec "$NS" "$@"; }
 # As the user, inside the namespace.
 as_user() { sudo ip netns exec "$NS" setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups env "$@"; }
 
 make_namespace() {
-  sudo ip netns add "$NS"
+  sudo ip netns del "$NS" 2>/dev/null || true
+  sudo nsenter -t 1 -m ip netns add "$NS"
   sudo ip -n "$NS" link set lo up
   sudo ip -n "$NS" link add leak0 index 900 type dummy
   sudo ip -n "$NS" addr add 192.0.2.2/24 dev leak0
@@ -80,21 +92,90 @@ routes() {
   done
 }
 
-# The unit's [Service] lines, filled in by the installer itself, as properties.
+# A function of the shipped root helper, or a line of it, taken as it is.
+lock_function() { sed -n "/^$1() {/,/^}/p" "$REPO/share/system/echo-lock"; }
+# Runs functions of echo-lock's here, for this user and HOME: lock_part HOME script
+lock_part() {
+  (
+    home="$1" user="$(id -un)" root="" never=echo-none-never-exists
+    F_DOWNLOADS="" F_FILMS=""
+    as_user() { "$@"; }
+    for name in own_paths writable_folders folders_text stub_path dropin_text resolv_text mounted_on place_of; do
+      eval "$(lock_function "$name")"
+      declare -F "$name" >/dev/null || { echo "echo-lock has no $name" >&2; exit 1; }
+    done
+    eval "$(sed -n "/^place_form=/,/}'\$/p" "$REPO/share/system/echo-lock")"
+    config="$home/.config/echo-torrent/echo-torrent.json"
+    if [[ -f $config ]]; then
+      F_DOWNLOADS="$(jq -r '.downloadDir // ""' "$config")"
+      F_FILMS="$(jq -r '.moviesDir // ""' "$config")"
+    fi
+    [[ -n $F_DOWNLOADS ]] || F_DOWNLOADS="$home/Downloads"
+    eval "$2"
+  )
+}
+
+# The unit's properties: the [Service] lines of the shipped template, then those
+# of the two drop-ins echo-lock writes (made by its own functions), with what a
+# test run needs rewritten. Left out, as only the real unit name can run them:
+# the VPN check and confirm before the start and the drop after it (echo-lock
+# refuses any other cgroup), so the lock's nftables table isn't loaded here;
+# killswitch.sh covers those on the installed unit.
 # unit_properties HOME
 unit_properties() {
   local home="$1"
-  rm -rf "$T/destdir"
-  DESTDIR="$T/destdir" HOME="$home" "$REPO/bin/install-system" --yes --binary "${ECHO_TEST_BINARY:-$REPO/build/echo-torrent}" >/dev/null
-  sed -n '/^\[Service\]/,/^\[Install\]/p' "$T/destdir/etc/systemd/system/echo-torrent-engine.service" |
+  local bin="${ECHO_TEST_BINARY:-$REPO/build/echo-torrent}"
+  local engine="${ECHO_TEST_ENGINE:-$REPO/build/engine/echo-torrent-engine}"
+  local engine_dir="$home/.config/echo-torrent/engine"
+  local user; user="$(id -un)"
+  local template="$REPO/share/system/echo-torrent-engine@.service"
+  local held='{}' folders path place now servers="162.252.172.57 149.154.159.92" line source target
+  mkdir -p "$T"
+  # What hold_folders records at each start: what each folder is on, or nothing.
+  folders="$(lock_part "$home" 'writable_folders; own_paths')" || return 1
+  while IFS= read -r path; do
+    now=""
+    if [[ -e $path ]]; then
+      place="$(lock_part "$home" "place_of $(printf '%q' "$path")")" || return 1
+      now="$(jq -r '.dev + " " + .sub' <<<"$place")"
+    fi
+    held="$(jq -c --arg path "$path" --arg now "$now" '.[$path] = $now' <<<"$held")"
+  done <<<"$folders"
+  sudo install -d -m 0755 "$T/record"
+  jq -cn --argjson held "$held" '{mounts: $held}' |
+    sudo install -m 0644 -o root -g root /dev/stdin "$T/record/held.json"
+  printf '{"schema":1,"name":"surfshark0","kind":"wireguard","ifindex":%s,"v4":"10.14.0.2","state":"locked","table":true}\n' \
+    "$HOST_INDEX" | sudo install -m 0644 -o root -g root /dev/stdin "$T/record/tunnel.json"
+  jq -cn --arg writable "$(lock_part "$home" writable_folders)" '{writable: ($writable | split("\n"))}' >"$T/folders.json"
+  lock_part "$home" "resolv_text '$servers'" >"$T/resolv.conf"
+
+  sed -n '/^\[Service\]/,/^\[Install\]/p' "$template" |
     grep -E '^[A-Za-z]+=' |
-    sed -e "s|^BindReadOnlyPaths=/etc/echo-torrent/resolv.conf|BindReadOnlyPaths=$T/destdir/etc/echo-torrent/resolv.conf|" \
-        -e "s|^RuntimeDirectory=echo-torrent-engine\$|RuntimeDirectory=$UNIT|" \
-        -e "s|+/usr/lib/echo-torrent/engine-lock|+$T/destdir/usr/lib/echo-torrent/engine-lock|"
-  # An installed Echo's list of folders is not the test's: the test's own is
-  # put over it. Only where there is one, or systemd would make it.
-  [[ ! -e /etc/echo-torrent/folders.json ]] ||
-    echo "BindReadOnlyPaths=$T/destdir/etc/echo-torrent/folders.json:/etc/echo-torrent/folders.json"
+    grep -vE '^BindReadOnlyPaths=/run/systemd/|^ExecStartPre=\+/usr/bin/systemctl restart echo-torrent-verify@|^ExecStartPre=\+/usr/lib/echo-torrent/echo-lock |^ExecStopPost=\+/usr/lib/echo-torrent/echo-lock |^ExecStopPost=-\+/usr/bin/systemctl stop echo-torrent-verify@' |
+    sed -e "s|^User=%i\$|User=$user|" \
+        -e "s|^RuntimeDirectory=echo-torrent-engine/%i\$|RuntimeDirectory=$UNIT|" \
+        -e "s|/usr/bin/echo-torrent|$bin|g" \
+        -e "s|/usr/lib/echo-torrent/echo-torrent-engine|$engine|g" \
+        -e "s|\${ECHO_ENGINE_DIR}|$engine_dir|g" \
+        -e "s|^BindReadOnlyPaths=/run/echo-torrent/%i\$|BindReadOnlyPaths=$T/record:/run/echo-torrent/$user|" \
+        -e "s|%i|$user|g"
+  # The drop-ins. In a private /media (private_media) the unit, which systemd
+  # makes outside it, is given each folder from where it really is.
+  while IFS= read -r line; do
+    [[ $line == [A-Za-z]*=* && $line != ConditionPathExists=* ]] || continue
+    if [[ -n ${ECHO_TEST_MEDIA:-} && $line == 'BindPaths="-/media/'* ]]; then
+      source="${line#BindPaths=\"-}" source="${source%\"}" target="$source"
+      # Two words, or systemd reads source:target as one missing path.
+      line="BindPaths=\"-$ECHO_TEST_MEDIA${source#/media}\":\"$target\""
+    fi
+    echo "$line"
+  done < <(lock_part "$home" 'folders_text; dropin_text surfshark0 10.14.0.2 "'"$servers"'"' |
+    sed -e "s|/etc/echo-torrent/$user/resolv.conf:|$T/resolv.conf:|")
+  # The harness's own: what a build tree in a home needs that /usr has already.
+  echo "BindReadOnlyPaths=$T/folders.json:/etc/echo-torrent/$user/folders.json"
+  echo "BindReadOnlyPaths=$bin"
+  echo "BindReadOnlyPaths=$engine"
+  [[ $engine == /usr/lib/* ]] || echo "ExecPaths=$engine"
 }
 
 # start_unit HOME [property to drop...]  A property is named (RestrictNetworkInterfaces)
@@ -115,13 +196,14 @@ start_kept() { # home properties [property to drop...]
       *) args+=(-p "$line") ;;
     esac
   done <<<"$properties"
-  [[ -z ${ECHO_TEST_MEDIA:-} ]] || args+=(-p "BindPaths=$ECHO_TEST_MEDIA:/media")
   # shellcheck disable=SC2086
   sudo systemd-run --quiet --collect --unit="$UNIT" -p "NetworkNamespacePath=/run/netns/$NS" "${args[@]}" -- $exec
 }
 stop_unit() {
   sudo systemctl stop "$UNIT" 2>/dev/null || true
   sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
+  # Root's stand-in record, which a test's own cleanup couldn't remove.
+  sudo rm -rf "${T:?}/record"
 }
 
 # A config folder for a throwaway engine under HOME.

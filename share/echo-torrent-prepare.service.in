@@ -1,7 +1,6 @@
 # Echo's helper: readies files on drives without sparse files and looks after
-# unplugged drives, with or without a window (src/keeper.h). bin/install-system
-# enables it, so that it runs from login, and Echo starts it if it isn't
-# running. With nothing to do it sleeps until something happens.
+# unplugged drives, with or without a window (src/keeper.h). Echo starts it if
+# it isn't running. With nothing to do it sleeps until something happens.
 [Unit]
 Description=Echo helper (drive preparation and drive safety)
 

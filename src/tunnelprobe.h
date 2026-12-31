@@ -18,7 +18,7 @@
 
 namespace TunnelProbe {
 
-inline const char *const kReportName = "probe.json";
+inline const char *const kSocketName = "probe.sock";
 constexpr int kEverySeconds = 30;  // while answered
 constexpr int kAgainSeconds = 5;   // while not
 constexpr int kStaleSeconds = 75;  // older than this says nothing
@@ -44,6 +44,15 @@ qint64 now();
 qint64 slept();
 QByteArray report(int ifindex, bool ok, qint64 atSeconds, qint64 sleptSeconds = slept());
 Lock::Check read(const QByteArray &report, int ifindex, qint64 nowSeconds, qint64 sleptSeconds = slept());
+
+// Unforgeable probe socket helpers: the client verifies SO_PEERCRED, the
+// peer's /proc/<pid>/cgroup, and SO_PEERPIDFD (when available) so a same-UID
+// process outside the engine's unit cannot spoof a passing report.
+QByteArray cgroupForUnit(const QString &unit);
+QByteArray ownCgroup();
+void setExpectedCgroupForTests(const QByteArray &line);
+QByteArray expectedCgroupForTests();
+bool fetch(const QString &socketPath, const QByteArray &expectedCgroupLine, QByteArray *out);
 
 // Forks the prober, which dies with this process. The interface index is the
 // one engine-check left in the runtime directory.

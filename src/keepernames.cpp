@@ -72,8 +72,12 @@ std::shared_ptr<void> Keeper::mayRename(const QJsonObject &t) {
     const QString drive = driveFor(folder);
     const Prepare::State state = m_store.read();
     const int status = t.value("status").toInt();
-    if (state.ejecting() || state.find(hashOf(t)) || state.drives.contains(drive) || status == 1 || status == 2
-        || !finished(t) || !Drive::at(drive, m_options.mountTable).usable || !m_options.ownFolder(folder))
+    // A record naming no drive holds back only the torrents in it.
+    const Prepare::Lost lost = state.drives.value(drive);
+    const bool away = state.drives.contains(drive) && (!lost.uuid.isEmpty() || lost.resume.contains(hashOf(t)));
+    const Drive::Mount at = Drive::at(drive, m_options.mountTable);
+    if (state.find(hashOf(t)) || away || status == 1 || status == 2 || !finished(t) || !at.usable
+        || at.unread || !m_options.ownFolder(folder))
         return {};
     const std::shared_ptr<void> job = Update::holdForJob(m_options.configDir);
     const std::shared_ptr<void> files = Names::hold(m_options.configDir, false);
@@ -122,7 +126,7 @@ bool Keeper::names(const QJsonArray &torrents, bool filling) {
         } else {
             const auto files = Names::hold(m_options.configDir, false);
             const auto job = Update::holdForJob(m_options.configDir);
-            if (files && job && !m_store.read().ejecting()) {
+            if (files && job) {
                 const Prepare::Store::Writing writing(m_store);
                 settle(journal, false);
             }
@@ -304,7 +308,10 @@ QString Keeper::request(const QJsonArray &torrents, const Names::Request &asked,
 bool Keeper::rename(const Names::Journal &journal) {
     const Names::Store store(m_options.configDir);
     Names::Journal written = journal;
-    written.uuid = Drive::at(driveFor(journal.parent), m_options.mountTable).uuid;
+    const Drive::Mount at = Drive::at(driveFor(journal.parent), m_options.mountTable);
+    if (at.unread)
+        return false;
+    written.uuid = at.uuid;
     if (!store.update([&](Names::State &s) { s.journal = written; }))
         return false; // nothing is moved that couldn't be written down
     if (cut("journaled"))
@@ -354,6 +361,38 @@ bool Keeper::rename(const Names::Journal &journal) {
     return settle(journal, true) == Settled::Done;
 }
 
+// The files of a rename under way are all under its old name or its new one,
+// and whole, as they were when it was begun.
+bool Keeper::renamingFilesThere(const Names::Journal &journal) {
+    const RpcReply reply = call("torrent_get", {{"ids", QJsonArray{journal.hash}},
+                                                {"fields", QJsonArray{"files", "file_stats"}}});
+    if (!reply.ok())
+        return false;
+    const QJsonObject t = reply.result.value("torrents").toArray().at(0).toObject();
+    const QJsonArray files = t.value("files").toArray(), stats = t.value("file_stats").toArray();
+    qsizetype found = 0;
+    for (qsizetype i = 0; i < files.size(); ++i) {
+        if (!stats.at(i).toObject().value("wanted").toBool(true))
+            continue;
+        const QString name = files[i].toObject().value("name").toString();
+        QStringList places;
+        if (journal.single) {
+            places = {journal.from, journal.to + "/" + journal.from};
+        } else {
+            for (const QString &top : {journal.from, journal.to, journal.from + kBetween, journal.to + kBetween})
+                places << top + name.mid(name.indexOf('/'));
+        }
+        const qint64 length = files[i].toObject().value("length").toInteger();
+        if (std::none_of(places.cbegin(), places.cend(), [&](const QString &place) {
+                const Prepare::Found file = Prepare::look(journal.parent, place, m_options.ownRoots());
+                return file.whole && QFileInfo(journal.parent + "/" + place).size() == length;
+            }))
+            return false;
+        ++found;
+    }
+    return found > 0;
+}
+
 Keeper::Settled Keeper::settle(const Names::Journal &journal, bool first) {
     const Names::Store store(m_options.configDir);
     const QJsonArray ids{journal.hash};
@@ -366,16 +405,26 @@ Keeper::Settled Keeper::settle(const Names::Journal &journal, bool first) {
     // A download folder gone from the drive it was on: there is nothing left to
     // finish, and nothing else is kept waiting. An unplugged drive, or another
     // in its place, says nothing about the folder.
-    const Drive::Mount drive = Drive::at(driveFor(journal.parent), m_options.mountTable);
-    const QString was = store.read().journal.uuid;
+    const QString mount = driveFor(journal.parent);
+    const Drive::Mount drive = Drive::at(mount, m_options.mountTable);
+    if (drive.unread)
+        return Settled::Later;
+    QString was = store.read().journal.uuid;
+    // Begun naming no drive: finished only where its own files are.
+    if (!mount.isEmpty() && drive.usable && was.isEmpty() && renamingFilesThere(journal)) {
+        was = drive.uuid;
+        store.update([&](Names::State &s) { s.journal.uuid = was; });
+    }
+    // In a home folder there is no drive to tell apart.
+    const bool same = mount.isEmpty() || was == drive.uuid;
     struct stat info {};
-    if (drive.usable && (was.isEmpty() || was == drive.uuid)
+    if (drive.usable && same
         && ::lstat(QFile::encodeName(journal.parent).constData(), &info) != 0 && errno == ENOENT) {
         store.update([](Names::State &s) { s.journal = {}; });
         return Settled::Back;
     }
     QJsonObject t = read();
-    if (t.isEmpty() || !drive.usable || !QFileInfo(journal.parent).isDir() || !m_options.ownFolder(journal.parent))
+    if (t.isEmpty() || !drive.usable || !same || !QFileInfo(journal.parent).isDir() || !m_options.ownFolder(journal.parent))
         return Settled::Later;
 
     // Where the files really are: the old name's place, or the new one's.
@@ -495,7 +544,8 @@ void Keeper::tidyNames(const QJsonArray &torrents) {
         if (!t.isEmpty() && !forgot && !filed)
             continue;
         const auto files = Names::hold(m_options.configDir, false);
-        if (!files || !Drive::at(driveFor(record.parent), m_options.mountTable).usable)
+        const Drive::Mount drive = Drive::at(driveFor(record.parent), m_options.mountTable);
+        if (!files || !drive.usable || drive.unread)
             continue;
         if (t.isEmpty()) {
             if (ours)

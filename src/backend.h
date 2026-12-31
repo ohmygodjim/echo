@@ -36,6 +36,9 @@ public:
     // Whether an add can be handed over before ready(), to be kept until the
     // engine takes it.
     virtual bool holdsEarlyAdds() const { return false; }
+    // An older Echo's VPN lock is in place, which setup can replace. Read it
+    // again after setupChanged.
+    virtual bool lockUpdate() const { return false; }
 
     // Whether the folder the engine names for this torrent may be opened, to be
     // asked off the GUI thread. Empty when any may.
@@ -47,8 +50,6 @@ public:
     virtual void resume(const QString &hash) = 0;
     virtual void pauseAll() = 0;
     virtual void resumeAll() = 0;
-    // Pauses what is on the drive, waits until nothing holds it and unmounts it.
-    virtual void eject() {}
     virtual void verify(const QString &hash) = 0;
     virtual void remove(const QString &hash, bool trashFiles) = 0;
     virtual void setAltSpeed(bool on) = 0;

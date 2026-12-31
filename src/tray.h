@@ -31,8 +31,6 @@ public:
     bool iconCrossed() const { return m_iconCrossed; }
     bool canBulkToggle() const { return m_canBulkToggle; }
     QString bulkActionLabel() const { return m_bulkActionLabel; }
-    bool canEject() const { return m_canEject; }
-    QString ejectLabel() const { return m_ejectLabel; }
     QString vpnLabel() const { return m_vpnLabel; }
     QString lockState() const { return m_lockState; }
     int pollIntervalMs() const { return m_pollIntervalMs; }
@@ -85,7 +83,6 @@ private:
     QString m_vpnInterface;
     bool m_driveMounted = false;
     bool m_driveRemovable = false;
-    bool m_ejecting = false;
     QString m_driveName;
     qint64 m_down = 0;
     qint64 m_up = 0;
@@ -96,8 +93,6 @@ private:
     bool m_iconCrossed = true;
     bool m_canBulkToggle = false;
     QString m_bulkActionLabel;
-    bool m_canEject = false;
-    QString m_ejectLabel;
     QString m_vpnLabel;
     QString m_statusHeaderText;
     QString m_tooltipText;

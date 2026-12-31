@@ -77,10 +77,9 @@ set_tests_properties(no-personal-names PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME qmllint COMMAND Qt6::qmllint --max-warnings 0 -I ${CMAKE_BINARY_DIR} ${echo_torrent_qml_sources})
 endif()
 
-# `cmake --install build --prefix ~/.local` puts the app in the launcher; a
-# package installs the same files under /usr. Installing starts and enables
-# nothing. The engine's system unit and what goes with it are written for one
-# user by bin/install-system, never by this.
+# `cmake --install build --prefix /usr` installs the app, system units, polkit
+# actions, and lock helper (echo-lock lives at /usr/lib/echo-torrent/echo-lock).
+# Installing starts and enables nothing.
 include(GNUInstallDirs)
 install(TARGETS echo-torrent RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES share/echo-torrent.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)

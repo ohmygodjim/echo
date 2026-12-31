@@ -29,6 +29,12 @@ export LC_ALL=C
 umask 022
 unset CDPATH
 
+# The watcher ends a round that is older than this (seconds) and stops that
+# user's engine. The slowest round that is working takes: 180 for the lock, a
+# stop (TimeoutStopSec, 60, to ask and 60 to kill), a start (90), and that stop
+# once more where it then fails: 510. Ending one too soon only shuts an engine.
+round_limit=600
+
 # As root, nothing from the environment is used. Otherwise (the tests) every
 # path is below a folder of theirs, and nothing here can do what they couldn't.
 if ((EUID == 0)); then
@@ -36,6 +42,7 @@ if ((EUID == 0)); then
   root=""
 else
   root="${ECHO_LOCK_ROOT:?echo-lock: run by root only}"
+  round_limit="${ECHO_LOCK_ROUND_LIMIT:-$round_limit}"
 fi
 
 never=echo-none-never-exists # over 15 characters: no interface can be named so
@@ -103,23 +110,25 @@ put() { # path [mode], content on stdin
 }
 
 # A change that fails leaves the files as they were, and the engine stopped.
-saved="" touched=()
+# bash runs `finish` inside whatever function was cut off, and it sees that
+# function's locals: `undo` and `touched` are no function's own.
+undo="" touched=()
 remember() { # path...
   local path
-  [[ -n $saved ]] || saved="$(mktemp -d)"
+  [[ -n $undo ]] || undo="$(mktemp -d)"
   for path in "$@"; do
-    [[ ! -e $path ]] || cp -p -- "$path" "$saved/${#touched[@]}"
+    [[ ! -e $path ]] || cp -p -- "$path" "$undo/${#touched[@]}"
     touched+=("$path")
   done
 }
 finish() {
   local status=$? i
   set +e
-  if [[ -n $saved ]]; then
+  if [[ -n $undo ]]; then
     if ((status != 0)); then
       for i in "${!touched[@]}"; do
-        if [[ -e $saved/$i ]]; then
-          put "${touched[i]}" <"$saved/$i"
+        if [[ -e $undo/$i ]]; then
+          put "${touched[i]}" <"$undo/$i"
         else
           rm -f -- "${touched[i]}"
         fi
@@ -127,22 +136,32 @@ finish() {
       systemctl daemon-reload
       say "the change failed; the files are as they were and the engine is stopped"
     fi
-    rm -rf -- "$saved"
+    rm -rf -- "$undo"
   fi
   exit "$status"
 }
 trap finish EXIT
 trap 'exit 130' INT TERM HUP
 
-# One change at a time. verify takes no lock: it runs inside a change's start.
-serialise() {
+# A lock file is root's alone, in a folder only root writes: nobody else can
+# open one, so nobody can hold it against a change. Held until $held is closed,
+# or the end.
+held=""
+hold() { # name seconds
   mkdir -p -- "$state"
   chmod 0755 "$state"
-  (umask 077 && : >>"$state/.lock")
-  chmod 0600 "$state/.lock"
-  exec 9>"$state/.lock"
-  flock -w 180 9 || die "another change is still under way"
+  (umask 077 && : >>"$state/$1")
+  chmod 0600 "$state/$1"
+  exec {held}>"$state/$1"
+  flock -w "$2" "$held" || die "another change is still under way"
 }
+# One change at a time for each user: what a change writes is that user's own,
+# so nobody waits for another's. What is shared has a lock of its own: setup's
+# (.lock: the polkit rules are one file for all, and a setup that fails puts
+# back what it found) and stamp's (.lock.stamp: one tunnel may serve several).
+# Order: setup's, then the user's, then stamp's; never the other way round.
+# verify takes no user's lock: it runs inside a change's start.
+serialise() { hold ".lock.$uid" 180; }
 
 # ---- What a tunnel is ----------------------------------------------------
 
@@ -180,11 +199,16 @@ look() { # name
 stamp_form='echo-torrent-[0-9a-f]{16}'
 stamp() {
   local mark
+  [[ ! $T_ALIAS =~ ^$stamp_form$ ]] || return 0
+  # Two users' checks at once must agree on the one mark: looked at again, held.
+  hold .lock.stamp 30
+  T_ALIAS="$(ip -j -d link show dev "$C_NAME" 2>/dev/null | jq -r '.[0].ifalias // ""')" || T_ALIAS=""
   if [[ ! $T_ALIAS =~ ^$stamp_form$ ]]; then
     mark="$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')" || die "can't mark $C_NAME"
     T_ALIAS="echo-torrent-$mark"
     ip link set dev "$C_NAME" alias "$T_ALIAS" || die "can't mark $C_NAME"
   fi
+  exec {held}>&-
 }
 
 # The NetworkManager profile that made it, or "unchecked" where none did (then a
@@ -210,9 +234,10 @@ nm_identity() { # name
 
 # Every one of four public addresses goes into it, asked as the user, so that
 # policy rules count. Catches split tunnels, Meshnet and an idle tunnel.
+probes=(1.1.1.1 8.8.8.8 93.184.216.34 129.0.0.1)
 routed() { # name
   local address device
-  for address in 1.1.1.1 8.8.8.8 93.184.216.34 129.0.0.1; do
+  for address in "${probes[@]}"; do
     device="$(ip -j -4 route get "$address" uid "$uid" 2>/dev/null | jq -r '.[0].dev // ""')" || return 1
     [[ $device == "$1" ]] || return 1
   done
@@ -452,7 +477,7 @@ folder_problem() { # path
   [[ -z $why ]] || { echo "$why"; return; }
   as_user test -d "$path" || { echo "isn't a folder that is there"; return; }
   local mounted=0
-  timeout 5 mountpoint -q -- "$path" || mounted=$?
+  timeout --foreground 5 mountpoint -q -- "$path" || mounted=$?
   ((mounted != 0)) || { echo "is a whole drive; choose a folder on it"; return; }
   # 32: it is not one. Anything else is no answer.
   ((mounted == 32 || mounted == 1)) || { echo "can't be looked at"; return; }
@@ -536,8 +561,18 @@ place_form='{fs: (if (.uuid // "") != "" then "uuid:" + .uuid else "at:" + .fsty
   dev: ."maj:min"}'
 place_of() { # path
   local seen
-  seen="$(as_user timeout -s KILL 5 findmnt -J -n -T "$1" -o TARGET,SOURCE,FSTYPE,UUID,FSROOT,MAJ:MIN)" || return 1
+  seen="$(mounted_on "$1")" || return 1
+  # A drive just plugged in can be mounted before udev has read its file
+  # system: told by its device's name, it would be another drive the next time.
+  # udev is waited for, briefly, and asked once more.
+  if jq -e '.filesystems[0] | (.uuid // "") == "" and (.source // "" | startswith("/dev/"))' <<<"$seen" >/dev/null; then
+    udevadm settle --timeout=5 || true
+    seen="$(mounted_on "$1")" || return 1
+  fi
   jq -ce --arg path "$1" ".filesystems[0] | $place_form" <<<"$seen"
+}
+mounted_on() { # path
+  as_user timeout --foreground -s KILL 5 findmnt -J -n -T "$1" -o TARGET,SOURCE,FSTYPE,UUID,FSROOT,MAJ:MIN
 }
 # What the unit binds that is the user's to swap: their own folders of Echo's,
 # and the few files of theirs the engine reads.
@@ -596,9 +631,151 @@ hold_folders() {
 folders_seen() {
   local folder seen=""
   while IFS= read -r folder; do
-    seen+="$(as_user timeout -s KILL 3 stat -c %d:%i -- "$folder" 2>/dev/null || echo -) "
+    seen+="$(as_user timeout --foreground -s KILL 3 stat -c %d:%i -- "$folder" 2>/dev/null || echo -) "
   done < <(jq -r '.writable[]' "$mine/folders.json")
   echo "$seen"
+}
+
+# ---- An older Echo (0.1) -------------------------------------------------
+#
+# Its engine is one system unit, locked by a script and a unit of its own.
+# Setting this one up stops it, puts the new lock in place, and only then takes
+# the old files away, the engine's unit first: cut off anywhere, the old engine
+# either cannot start or starts under the whole of its own lock. Only these
+# paths go, each only as Echo left it; nothing of the user's is looked at. Both
+# engines use one torrent list, so the new one isn't started while the old one
+# runs or is due at boot (and its unit Conflicts= with it).
+
+old_unit=echo-torrent-engine.service
+old_lock=echo-torrent-engine-lock.service
+old_there="an older Echo's engine is still here, running or due at boot, and both would use one torrent list. Run Echo's setup again: it replaces the old one and keeps your torrents"
+old_records="$conf/installed" # root's copy of each file, kept at its install
+old_marker="# From surfshark0, by 90-echo-torrent-engine."
+old_files=(
+  "$units/$old_unit" "$units/$old_lock" "$root/usr/lib/echo-torrent/engine-lock"
+  "$root/etc/NetworkManager/dispatcher.d/90-echo-torrent-engine"
+  "$rules/49-echo-torrent-engine.rules"
+  "$conf/folders.json" "$conf/resolv.conf" "$conf/resolv.conf.previous" "$conf/system-revision"
+)
+
+# Is it still the file Echo wrote: as the copy kept at its install or, where
+# that is gone, as 0.1.3 shipped or rewrote it. A link never is.
+old_ours() { # path
+  local name="${1##*/}" sum kept first=""
+  [[ -f $1 && ! -L $1 ]] || return 1
+  sum="$(sha256sum <"$1")"
+  if [[ ! -L $old_records && -f $old_records/$name && ! -L $old_records/$name ]]; then
+    kept="$(sha256sum <"$old_records/$name")"
+    [[ $sum != "$kept" ]] || return 0
+  fi
+  IFS= read -r first <"$1" || true
+  sum="${sum%% *}"
+  case $name in
+    engine-lock) [[ $sum == ce99313967ea00d8fc2d6c23fb5d99968c93a1603988961417a480d0c1c2b90b ]] ;;
+    "$old_lock") [[ $sum == 99dd2b6c0a495d39167399be84a9fb6a3aedee09e0b16bc2beabc8fe51861712 ]] ;;
+    90-echo-torrent-engine) [[ $sum == 1084f4a59a329ed422b3159bf28601112c887418cec58c83958e328f0ea07cd7 ]] ;;
+    resolv.conf | resolv.conf.previous)
+      [[ $first == "$old_marker" || $sum == 65970b3aaf0ec6e4c0cef3467f8fcf46cd782c4c048260545a813ba3e6d639f9 ]] ;;
+    system-revision) [[ $first =~ ^[0-9a-f]{64}$ ]] ;;
+    *) false ;;
+  esac
+}
+old_drop() { # path
+  [[ -e $1 || -L $1 ]] || return 0
+  if old_ours "$1"; then
+    rm -f -- "$1"
+    step
+  else
+    say "left alone, as it isn't as Echo installed it: $1"
+  fi
+}
+old_here() {
+  local path
+  for path in "${old_files[@]}" "$units/multi-user.target.wants/$old_unit" "$old_records" "$root/run/echo-torrent-lock"; do
+    [[ ! -e $path && ! -L $path ]] || return 0
+  done
+  return 1
+}
+# Not one process of it left.
+old_stopped() { # [unit]
+  local unit="${1:-$old_unit}" said events
+  events="$root/sys/fs/cgroup/system.slice/$unit/cgroup.events"
+  said="$(systemctl show -p ActiveState --value "$unit" 2>/dev/null)" || return 1
+  [[ $said == inactive || $said == failed ]] || return 1
+  [[ ! -e $events || $(<"$events") != *"populated 1"* ]]
+}
+old_can_run() { ! old_stopped || systemctl is-enabled --quiet "$old_unit" 2>/dev/null; }
+# Whose engine it is, as its unit says.
+old_owner() {
+  local line
+  [[ -f $units/$old_unit ]] || return 0
+  while IFS= read -r line; do
+    [[ ! $line =~ ^User=([a-z_][a-z0-9_.-]{0,31})$ ]] || echo "${BASH_REMATCH[1]}"
+  done <"$units/$old_unit"
+}
+old_stop() { # what became of the rest
+  ! old_stopped || return 0
+  systemctl stop "$old_unit" || true
+  step
+  old_stopped ||
+    die "an older Echo's engine is still running, so $1. Stop it (sudo systemctl stop $old_unit), then set Echo up again"
+}
+# Before anything is changed: an engine unit that isn't as Echo wrote it isn't
+# taken away, and while it is there that engine can be started.
+old_check() {
+  local path="$units/$old_unit"
+  [[ ! -e $path && ! -L $path ]] || old_ours "$path" ||
+    die "$path isn't as an older Echo installed it, so nothing was changed. Move it elsewhere (sudo mv $path /root/), then set Echo up again"
+}
+# Only once the new lock is in place.
+old_retire() {
+  local path wants="$units/multi-user.target.wants/$old_unit"
+  old_here || return 0
+  # The new lock is in place: nothing from here on takes it back.
+  [[ -z $undo ]] || rm -rf -- "$undo"
+  undo=""
+  if [[ -L $wants && $(readlink -- "$wants") == */"$old_unit" ]]; then
+    rm -f -- "$wants"
+    step
+  fi
+  old_drop "$units/$old_unit"
+  reload_units
+  # Started again meanwhile, it is still under all of its lock.
+  old_stop "its lock stays as it is"
+  if [[ -e $units/$old_unit || -L $units/$old_unit ]]; then
+    say "an older Echo's engine unit is still there, so its lock stays too"
+    return 0
+  fi
+  if ! old_stopped "$old_lock"; then
+    systemctl stop "$old_lock" || true
+    step
+  fi
+  if ! old_stopped "$old_lock"; then
+    say "an older Echo's lock is still running, so its files and table stay. Run Echo's setup again"
+    return 0
+  fi
+  # Its table only now, as that lock would put it back. It drops what another
+  # tunnel carries from the old one's address. (1.0's are echo_torrent_<uid>.)
+  if nft list table inet echo_torrent >/dev/null 2>&1; then
+    nft delete table inet echo_torrent || say "the older Echo's nftables table stays until the next boot"
+    step
+  fi
+  for path in "${old_files[@]:1}"; do old_drop "$path"; done
+  [[ ! -e $root/run/echo-torrent-lock ]] || rm -rf -- "$root/run/echo-torrent-lock"
+  step
+  reload_units
+  # The records last: they are what says whose a file is, if this is cut off.
+  # (A user may be called "installed": their folder is not this one.)
+  if [[ -d $old_records && ! -L $old_records && ! -e $old_records/vpn.json ]]; then
+    for path in "${old_files[@]}"; do
+      [[ -e $path || -L $path ]] || rm -f -- "$old_records/${path##*/}"
+      step
+    done
+    rmdir -- "$old_records" 2>/dev/null || say "left alone: $old_records"
+  fi
+  for path in "$conf"/before.* "$units/$old_unit.d"; do
+    [[ ! -e $path ]] || say "left alone, as Echo didn't finish or didn't make it: $path"
+  done
 }
 
 # ---- What the user asks for ----------------------------------------------
@@ -675,15 +852,21 @@ cmd_setup() {
   arguments id "$@"
   set_caller
   needs_tools
-  [[ ! -e $units/echo-torrent-engine.service ]] ||
-    die "an older Echo's engine is installed here. Remove it first (bin/uninstall-system)"
   [[ $home =~ ^/ && ! $home =~ $bad_path && $(as_user realpath -m -- "$home") == "$home" ]] ||
     die "a home folder like this isn't supported: $home"
+  hold .lock 180
   serialise
   check_new
   F_DOWNLOADS="$A_DOWN" F_FILMS="$A_FILMS"
   check_folders
+  old_check
+  local whose ran=0
+  whose="$(old_owner)"
+  old_stopped || ran=1
   # Nothing of the system's has been written up to here.
+  old_stop "nothing was changed"
+  ((!ran)) || [[ -z $whose || $whose == "$user" ]] ||
+    say "$whose's older Echo engine was stopped. Their torrents and settings are kept; they set Echo up again from their own account"
   stop_engine
   remember "$mine/vpn.json" "$mine/folders.json" "$mine/resolv.conf" "$mine/address" "$run/tunnel.json" \
     "$(dropin)" "$units/$engine_unit.d/10-folders.conf" "$rules/49-echo-torrent.rules"
@@ -702,6 +885,7 @@ cmd_setup() {
   reload_units
   systemctl enable --now echo-torrent-watch.service || die "the watcher didn't start"
   step
+  old_retire
   warn_unchecked
 }
 
@@ -728,10 +912,12 @@ cmd_approve() {
   needs_tools
   serialise
   [[ -r $mine/vpn.json ]] || die "Echo isn't set up yet"
+  ! old_can_run || die "$old_there"
   check_new
   local approvals
   approvals="$(approve_text)" || exit 1
   switch_to <<<"$approvals"
+  old_retire
   warn_unchecked
 }
 
@@ -754,6 +940,7 @@ cmd_folders() {
   needs_tools
   serialise
   [[ -r $mine/vpn.json ]] || die "Echo isn't set up yet"
+  ! old_can_run || die "$old_there"
   F_DOWNLOADS="$A_DOWN" F_FILMS="$A_FILMS"
   check_folders
   if engine_runs || [[ -e $run/held ]]; then was=1; fi
@@ -764,6 +951,7 @@ cmd_folders() {
   forget_held
   reload_units
   ((!was)) || start_engine
+  old_retire
 }
 
 # ---- The lock itself -----------------------------------------------------
@@ -784,6 +972,9 @@ engine_group() { # cgroup
     -d $root/sys/fs/cgroup/$1 ]]
 }
 
+# (Every `timeout` is --foreground: without it the command gets a process group
+# of its own, out of reach of the watcher ending a round, with the lock's file
+# still open. None of them starts anything further.)
 # The VPN's own encrypted flow, as nftables matches, one a line. WireGuard and
 # OpenVPN's kernel offload send it with the socket of the packet inside, so it
 # looks like the engine's. It is let through by all that is known of it: the
@@ -819,7 +1010,7 @@ transport() {
 # Asks the kernel's OpenVPN module for the peers of the interface with this index:
 # where it sends to now, also after the server has moved.
 ovpn_peers() { # ifindex
-  timeout 5 python3 -I - "$1" <<'PY'
+  timeout --foreground 5 python3 -I - "$1" <<'PY'
 import os, socket, struct, sys
 
 def attr(kind, data):
@@ -978,6 +1169,12 @@ cmd_verify() {
   [[ -z ${PKEXEC_UID:-} ]] || die "only the engine's unit runs this"
   set_user "$1"
   verifying=1
+  if old_can_run; then
+    explain "$old_there" || true
+    # Stopped, not left to fail: a try every 30 s would each stop the old one.
+    systemctl --no-block stop "$engine_unit" || true
+    die "$old_there"
+  fi
   chosen || die "no VPN is approved"
   start="$(this_start)" || exit 1
   read -r invocation group <<<"$start"
@@ -1044,7 +1241,7 @@ cmd_reconcile() {
   [[ -e $mine/vpn.json ]] || return 0
   if ! chosen; then
     say "$user's approval can't be read; the engine is stopped"
-    shut || say "couldn't shut the table"
+    cut_off
     record failed 0 "" "" false ""
     explain "Your saved VPN lock file is damaged, so downloads are stopped to stay safe. Re-approve your VPN to continue" || true
     stop_engine
@@ -1059,6 +1256,15 @@ shut() {
   group="$(systemctl show -p ControlGroup --value "$engine_unit")" || return 1
   [[ -n $group ]] || return 0
   load "${group#/}" ""
+}
+# Cuts a running engine off at once, ahead of the wait for it to stop: by its
+# table, and where that can't be loaded, by killing it. A stop may take a minute
+# (TimeoutStopSec, for its files' sake), and nothing is left to that.
+# (Not `cut`: a function of that name would take the place of cut(1).)
+cut_off() {
+  if (shut); then return 0; fi
+  say "couldn't shut the table; the engine is killed"
+  systemctl kill --signal=SIGKILL "$engine_unit" || say "couldn't kill it"
 }
 bring_in_line() {
   local was=0 held=0 table=1 seen moved=0 group current saved index flows now stamped again=0
@@ -1099,7 +1305,7 @@ bring_in_line() {
       # Said at once, then everything of the engine's is dropped, then it is
       # stopped: only a new start and its checks pin a tunnel again.
       [[ ! -r $run/tunnel.json ]] || record "${R_STATE:-locked}" "$R_INDEX" "$R_V4" "$R_DNS" false "$R_INVOCATION"
-      shut || say "couldn't shut the table"
+      cut_off
       stop_engine
     fi
   fi
@@ -1116,7 +1322,7 @@ bring_in_line() {
       if ((T_INDEX != R_INDEX || again)) || [[ $T_V4 != "$R_V4" || $(resolvers "$C_NAME" "$T_V4") != "$R_DNS" ||
             $R_STATE != locked || $(dropin_name) != "$C_NAME" ]] || ((held)) ||
         ! grep -qsF -- ":$(stub_path)" "$(dropin)"; then
-        ((!again)) || shut || say "couldn't shut the table"
+        ((!again)) || cut_off
         stop_engine
         write_tunnel
         forget_held
@@ -1129,7 +1335,7 @@ bring_in_line() {
       if [[ $R_STATE != failed || $(dropin_name) != "$never" ]]; then
         say "something else holds the name $C_NAME; the engine is shut in"
         ((!was)) || echo | put "$run/held"
-        shut || say "couldn't shut the table"
+        cut_off
         stop_engine
         write_tunnel
         explain "$impostor_reason"
@@ -1182,30 +1388,132 @@ cmd_resume() {
   engine_runs || start_engine
 }
 
-# Between the full rounds: has the VPN's own flow moved? Some moves (a roaming
-# WireGuard peer, a new server set in place) make no event.
+# ---- Between the full rounds ----
+#
+# Some changes make no event (a roaming WireGuard peer, a new server, key or
+# port set in place, a profile renamed), so they are looked for every two
+# seconds. The watcher looks as cheaply as it can, and starts follow only when
+# something follow decides from differs from the last time it found all well.
+
+table_form='table inet echo_torrent_([0-9]+)'
+group_form='cgroupv2 level [0-9]+ "([^"]+)"'
+
+# Whether there is anything to look after: a tunnel pinned, and processes of the
+# engine's that could send through it. Builtins only. True when it can't be told.
+watched() { # name
+  local index="" table="" line
+  { read -r index _ <"$state/$1/pin"; } 2>/dev/null || return 1
+  [[ $index =~ ^[0-9]+$ ]] || return 1
+  IFS= read -r -d '' table 2>/dev/null <"$state/$1/table" || true
+  [[ $table =~ $group_form ]] || return 0
+  { while read -r line; do
+    [[ $line != "populated 1" ]] || return 0
+  done <"$root/sys/fs/cgroup/${BASH_REMATCH[1]}/cgroup.events"; } 2>/dev/null || true
+  return 1
+}
+
+# All that follow decides from, into REPLY: the files, the engine's processes,
+# the interface, its address, where the four addresses go, and who and where the
+# tunnel is. One ip, and one wg (else nmcli, and the OpenVPN module). Fails when
+# it can't be had. Needs $mine and $run.
+sample() {
+  local table="" pin="" approvals="" address="" record="" procs="" live="" said="" batch=""
+  local index owner name kind probe line a b c d first=1
+  IFS= read -r -d '' table 2>/dev/null <"$run/table" || true
+  IFS= read -r -d '' pin 2>/dev/null <"$run/pin" || true
+  IFS= read -r -d '' approvals 2>/dev/null <"$mine/vpn.json" || true
+  IFS= read -r -d '' address 2>/dev/null <"$mine/address" || true
+  IFS= read -r -d '' record 2>/dev/null <"$run/tunnel.json" || true
+  [[ $pin =~ ^([0-9]+)" " ]] || return 1
+  index="${BASH_REMATCH[1]}"
+  [[ $table =~ $table_form ]] || return 1
+  owner="${BASH_REMATCH[1]}"
+  [[ $table =~ $group_form ]] || return 1
+  # Other processes: the engine went from starting to running, or anew.
+  IFS= read -r -d '' procs 2>/dev/null <"$root/sys/fs/cgroup/${BASH_REMATCH[1]}/cgroup.procs" || true
+  [[ $record =~ \"name\":\"([^\"]+)\",\"kind\":\"(wireguard|ovpn|tun)\" ]] || return 1
+  name="${BASH_REMATCH[1]}" kind="${BASH_REMATCH[2]}"
+  valid_interface "$name" || return 1
+  printf -v batch 'addr show dev %s\n' "$name"
+  for probe in "${probes[@]}"; do batch+="route get $probe uid $owner"$'\n'; done
+  # Last: in a batch `link show` leaves its address family behind, and an
+  # `addr show` after it lists no address.
+  batch+="link show dev $name"$'\n'
+  # -force: a question without an answer is part of what is seen.
+  live="$(ip -4 -o -force -batch - <<<"$batch" 2>&1)" || live+=" ip $?"
+  # Lifetimes count down; that is no change.
+  while [[ $live =~ (valid_lft|preferred_lft|expires)" "[0-9]+sec ]]; do
+    live="${live//"${BASH_REMATCH[0]}"/"${BASH_REMATCH[1]}"}"
+  done
+  live+=$'\n'
+  if [[ $kind == wireguard ]]; then
+    said="$(wg show "$name" dump 2>/dev/null)" || live+="wg $?"
+    # Its key, port and mark; each peer and where it is. Not the private and
+    # preshared keys, and not the handshake and counters, which always move.
+    while IFS=$'\t' read -r a b c d _; do
+      if ((first)); then live+="$b $c $d"; first=0; else live+=" $a $c"; fi
+    done <<<"$said"
+  else
+    if command -v nmcli >/dev/null; then
+      said="$(nmcli -t -f DEVICE,STATE,CON-UUID device 2>/dev/null)" || live+="nm $?"
+      while IFS= read -r line; do
+        [[ $line != "$name:"* ]] || live+="$line"$'\n'
+      done <<<"$said"
+    fi
+    if [[ $kind == ovpn ]]; then
+      said="$(ovpn_peers "$index" 2>/dev/null)" || live+="peers $?"
+      live+="$said"
+    fi
+  fi
+  REPLY="$table$pin$approvals$address$record$procs$live"
+}
+
+# Whether all is as it was when follow last found nothing to do.
+unchanged() { # name
+  local seen=""
+  mine="$conf/$1" run="$state/$1"
+  sample || return 1
+  IFS= read -r -d '' seen 2>/dev/null <"$run/seen" || true
+  [[ $seen == "$REPLY" ]]
+}
+
+# Has anything of the tunnel's changed? Reconciles if so.
 cmd_follow() {
-  local index="" stamped="" flows="" now
+  local index="" stamped="" flows="" now seen=""
   [[ -z ${PKEXEC_UID:-} ]] || die "only the watcher runs this"
   set_user "$1"
   [[ $(engine_state) == active ]] || return 0
   [[ -r $run/pin ]] || return 0
   { read -r index stamped; flows="$(cat)"; } <"$run/pin" || return 0
   [[ $index =~ ^[0-9]+$ ]] && chosen || return 0
+  # Taken before looking: what changes meanwhile differs the next time.
+  if sample; then seen="$REPLY"; fi
   assess
   if [[ $S == good && $T_INDEX == "$index" && $T_ALIAS == "$stamped" ]]; then
     now="$(transport "$index")" || now=unknown
-    [[ $now != "$flows" ]] || return 0
+    if [[ $now == "$flows" ]]; then
+      # Only "nothing to do" is remembered: all else is looked at again at once.
+      # It holds the server's address, so it is root's alone, as the pin is.
+      if [[ -n $seen ]]; then
+        umask 077
+        printf '%s' "$seen" >"$run/seen" || say "couldn't note what was seen"
+        umask 022
+      fi
+      return 0
+    fi
   fi
   cmd_reconcile "$1"
 }
 
+# Who has approved a VPN, into all_users.
+all_users=()
 users() {
-  local file name
+  local file
+  all_users=()
   for file in "$conf"/*/vpn.json; do
     [[ -e $file ]] || continue
-    name="${file%/vpn.json}"
-    echo "${name##*/}"
+    file="${file%/vpn.json}"
+    all_users+=("${file##*/}")
   done
 }
 # Whether a monitor's line can have changed a lock: all of them but nftables
@@ -1224,20 +1532,97 @@ mono_now() {
   read -r u _ </proc/uptime
   REPLY=${u%%.*}
 }
+# ---- The rounds under way ----
+#
+# cmd_watch's: each user's round under way (busy, its process), how long it has
+# run (age), who is owed a full one after it (again), and whose engine is to be
+# shut in because a round didn't end as one does (closing).
+
+# Who no longer has an approval is owed nothing. A round under way is still
+# followed to its end.
+forget_removed() {
+  local name
+  for name in "${!again[@]}" "${!closing[@]}" "${!closed_at[@]}"; do
+    [[ -e $conf/$name/vpn.json ]] || unset "again[$name]" "closing[$name]" "closed_at[$name]"
+  done
+}
+
+# A round that couldn't be done ends so, once it has stopped the engine itself.
+round_handled=10
+
+# Fail closed: shut in, stopped, marked to come back, and said why. False if the
+# engine couldn't be stopped.
+give_up() { # name
+  say "couldn't bring $1's engine in line; it is stopped"
+  # What follow last found well no longer counts.
+  [[ ! -e $state/$1/seen ]] || : >"$state/$1/seen" || true
+  "$BASH" -p "$0" cut-off "$1" || say "couldn't cut it off first"
+  systemctl stop "echo-torrent-engine@$1.service" || { say "couldn't stop it"; return 1; }
+  "$BASH" -p "$0" explain "$1" "Echo couldn't check the VPN lock, so the engine was stopped. Press Apply to try again" || true
+}
+
+# Takes the finished rounds off busy and ends those too old. A round is under
+# way only while the shell lists it as a running child: a finished one's number
+# may be another process's by now. The list goes through a file, so that no
+# process is started for it.
+reap() { # seconds since the last time
+  local name status running=()
+  ((${#busy[@]})) || return 0
+  # (Also reached where errexit is off: without the list nothing can be told.)
+  jobs -rp >"$state/.watch-rounds" || die "can't list the rounds under way"
+  mapfile -t running <"$state/.watch-rounds" || die "can't list the rounds under way"
+  for name in "${!busy[@]}"; do
+    if [[ " ${running[*]} " != *" ${busy[$name]} "* ]]; then
+      status=0
+      wait "${busy[$name]}" 2>/dev/null || status=$?
+      # Ended without doing its work or stopping the engine: killed, or worse.
+      ((status == 0 || status == round_handled)) || closing[$name]=1
+    else
+      ((age[$name] += $1, 1))
+      ((age[$name] >= round_limit)) || continue
+      say "the check of $name's engine hangs; it is ended"
+      # Its own group: all it started goes with it. Not waited for: what the
+      # kernel holds can't be ended, and nothing may wait for it.
+      kill -KILL -- "-${busy[$name]}" 2>/dev/null || say "couldn't end it"
+      closing[$name]=1
+    fi
+    unset "busy[$name]" "age[$name]"
+  done
+}
+
+# Whether a round that had to wait for the one before it can now be run.
+owed() {
+  local name
+  ((${#again[@]})) || return 1
+  reap 0
+  for name in "${!again[@]}"; do
+    [[ -n ${busy[$name]:-} ]] || return 0
+  done
+  return 1
+}
 cmd_watch() {
-  local line n name now pid pids=()
+  local line n name now this tick last step
+  local -A busy=() age=() again=() closing=() closed_at=()
   [[ -z ${PKEXEC_UID:-} ]] || die "only the watcher's unit runs this"
   # Its end stops every engine (BindsTo=); those that ran are started again.
-  for name in $(users); do
-    "$BASH" -p "$0" resume "$name" || say "couldn't start $name's engine again"
+  mkdir -p -- "$state"
+  users
+  for name in "${all_users[@]}"; do
+    set -m
+    { set +m; "$BASH" -p "$0" resume "$name" || say "couldn't start $name's engine again"; } &
+    set +m
+    busy[$name]=$! age[$name]=0 again[$name]=1
   done
   # Events of all that can change a lock. A monitor that ends is started again
   # and everything looked at anew; if they keep ending, this does too, and the
   # engines with it: none runs unwatched.
   mono_now
+  last=$REPLY
   local ended=0 since=$REPLY round=reconcile full=$REPLY waited status
   while :; do
     exec 3< <(
+      # Its own jobs only: it would end the rounds under way with its monitors.
+      disown -a 2>/dev/null || true
       ip -4 -o monitor link address route rule &
       nft monitor 2>/dev/null &
       findmnt --poll --noheadings -o ACTION,TARGET &
@@ -1247,23 +1632,56 @@ cmd_watch() {
       echo ECHO-LOCK-DEAD
     )
     while :; do
-      pids=()
-      for name in $(users); do
-        # Run each user's round in parallel so one slow-stopping engine never
-        # stalls another user's lock reconciliation. serialise locks per user.
+      # The rounds' age. The loop turns every two seconds at the most: a longer
+      # step is the machine having slept, which no round ran through.
+      mono_now
+      step=$((REPLY - last))
+      last=$REPLY
+      ((step <= 5)) || step=5
+      reap "$step"
+      users
+      forget_removed
+      for name in "${all_users[@]}"; do
+        # Each user's rounds run by themselves, one at a time: one slow-stopping
+        # engine or change under way holds back that user's and nobody else's.
+        if [[ -n ${busy[$name]:-} ]]; then
+          [[ $round != reconcile ]] || again[$name]=1
+          continue
+        fi
+        this=$round
+        if [[ -n ${closing[$name]:-} ]]; then
+          # Shutting in comes first, and is tried until it works, but never
+          # sooner than two seconds after the last try: loading the table is
+          # itself an event, and would otherwise start the next one at once.
+          unset "again[$name]"
+          ((last - ${closed_at[$name]:--2} >= 2)) || continue
+          this=close
+          closed_at[$name]=$last
+          unset "closing[$name]"
+        else
+          [[ -z ${again[$name]:-} ]] || this=reconcile
+          unset "again[$name]"
+        fi
+        # Nothing is started for an engine that isn't running between the rounds.
+        [[ $this != follow ]] || watched "$name" || continue
+        # A process group of its own, so that it can be ended with all it starts.
+        set -m
         (
-          "$BASH" -p "$0" "$round" "$name" || {
-            say "couldn't bring $name's engine in line; it is stopped"
-            systemctl stop "echo-torrent-engine@$name.service" || say "couldn't stop it"
-            "$BASH" -p "$0" explain "$name" "Echo couldn't check the VPN lock, so the engine was stopped. Press Apply to try again" || true
-          }
+          set +m
+          if [[ $this == close ]]; then
+            give_up "$name" || exit 1
+          else
+            [[ $this != follow ]] || ! unchanged "$name" || exit 0
+            "$BASH" -p "$0" "$this" "$name" || {
+              give_up "$name" || exit 1
+              exit "$round_handled"
+            }
+          fi
         ) &
-        pids+=("$!")
+        set +m
+        busy[$name]=$! age[$name]=0
       done
-      for pid in "${pids[@]}"; do
-        wait "$pid" || true
-      done
-      # Without an event that matters: the flow is looked at every two seconds,
+      # Without an event that matters: the tunnel is looked at every two seconds,
       # and all of it every half minute. Status 1 is the end of the stream, above
       # 128 a timeout.
       round=follow
@@ -1272,8 +1690,11 @@ cmd_watch() {
       while :; do
         mono_now
         ((REPLY - waited < 2)) || break
-        line="" status=0
-        read -r -t 1 -u 3 line || status=$?
+        # What is owed is run as soon as the round before it ends.
+        ! owed || break
+        line="" status=0 tick=1
+        ((${#again[@]} == 0)) || tick=0.1
+        read -r -t "$tick" -u 3 line || status=$?
         ((status != 1)) && [[ $line != ECHO-LOCK-DEAD ]] || break 2
         if ((status == 0)) && matters "$line"; then
           round=reconcile
@@ -1320,6 +1741,12 @@ case "$command" in
     # Stopped, not by you: brought back once all is well again.
     [[ ! -e $run/wanted ]] || echo | put "$run/held"
     explain "$2"
+    ;;
+  cut-off)
+    (($# == 1)) && [[ -z ${PKEXEC_UID:-} ]] || die "only the watcher runs this"
+    set_user "$1"
+    chosen || true # its name goes into the table's comment
+    cut_off
     ;;
   watch) cmd_watch ;;
   reconcile) (($# == 1)) || die "reconcile needs a user"; cmd_reconcile "$1" ;;

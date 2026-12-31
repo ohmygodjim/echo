@@ -38,11 +38,9 @@ Item {
     property bool driveMounted: true
     property bool driveReturned: false
     property bool driveRemovable: false
-    property bool ejecting: false
     property string driveName: ""
 
     property string actionError: ""
-    property string actionNotice: ""
 
     property real downRate: 0
     property real upRate: 0
@@ -108,9 +106,8 @@ Item {
     readonly property bool cutOff: vpnBlocked && vpnStatus !== "disconnected"
     readonly property bool vpnUnverified: effectiveLockState === "unverified" || (engineStatus === "ready" && vpnConfigured && !vpnPendingApply && !vpnDown && !vpnOn && !vpnExposed && effectiveLockState !== "applying" && effectiveLockState !== "noTraffic")
 
-    // Adaptive SSD hiding: driveRemovable hides Eject and drive-name prefix; driveMounted stays truthful.
+    // Adaptive SSD hiding: driveRemovable hides the drive-name prefix; driveMounted stays truthful.
     readonly property bool showDriveUi: driveRemovable
-    readonly property bool showEject: showDriveUi
     readonly property bool driveMissing: !driveMounted
     readonly property bool showDriveReturned: showDriveUi && driveReturned
     readonly property string driveLabel: showDriveUi ? (plain(driveName) || tr("drive.generic")) : ""
@@ -407,7 +404,6 @@ Item {
     function runAction(args) {
         if (actionProc.running) return
         actionError = ""
-        actionNotice = ""
         actionProc.command = [cliCommand].concat(args)
         actionProc.running = true
     }
@@ -428,11 +424,6 @@ Item {
 
     function resumeAll() {
         runAction(["resume-all"])
-    }
-
-    function eject() {
-        if (!showEject || ejecting) return
-        runAction(["eject"])
     }
 
     function open() {
@@ -457,7 +448,6 @@ Item {
             root.driveReturned = false
         } else if (!root.driveMounted && root.driveRemovable) {
             root.driveReturned = true
-            root.actionNotice = ""
             returnedTimer.restart()
         }
         root.driveMounted = mounted
@@ -478,9 +468,7 @@ Item {
         driveMounted = true
         driveReturned = false
         driveRemovable = false
-        ejecting = false
         driveName = ""
-        actionNotice = ""
         downRate = 0
         upRate = 0
         activeCount = 0
@@ -494,7 +482,6 @@ Item {
             refresh()
         } else {
             actionError = ""
-            actionNotice = ""
         }
     }
 
@@ -538,7 +525,6 @@ Item {
 
                 root.driveRemovable = parsed.driveRemovable === true
                 root.setDriveMounted(parsed.driveMounted !== false)
-                root.ejecting = parsed.ejecting === true
                 root.driveName = typeof parsed.driveName === "string" ? parsed.driveName.slice(0, 60) : ""
 
                 root.downRate = Number(parsed.down) || 0
@@ -554,13 +540,6 @@ Item {
 
     Process {
         id: actionProc
-        stdout: StdioCollector {
-            onStreamFinished: {
-                if (actionProc.command[1] === "eject") {
-                    root.actionNotice = text.trim().split("\n")[0].slice(0, 200)
-                }
-            }
-        }
         stderr: StdioCollector {
             onStreamFinished: {
                 const msg = text.trim().split("\n")[0].slice(0, 200)

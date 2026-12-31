@@ -88,7 +88,7 @@ Handles first-run setup, folder selection, and optional Films library settings.
 | `applyMessage` | `QString` | Progress text (e.g. `"Locking Echo to NordVPN and starting engine…"`). |
 | `lastError` | `QString` | Non-empty on failure or cancel, or why a folder was refused. Say `"no system files were changed"` only when that is true; if a rollback failed, say so. |
 | `downloadDir` | `QString` | Defaults to `~/Downloads`. |
-| `downloadDirOnRemovable` | `bool` | `true` only on a removable or external mount (udisks-ejectable or USB). |
+| `downloadDirOnRemovable` | `bool` | `true` only on a removable or external mount (removable or USB). |
 | `downloadDirNeedsPrealloc` | `bool` | `true` only on exFAT/FAT filesystems. |
 | `filmsEnabled` | `bool` | Defaults to `false` on fresh 1.0 installs. |
 | `filmsDir` | `QString` | Empty until enabled and chosen. |
@@ -127,13 +127,13 @@ polkit agent or no packaged helper → message with the terminal command.
 ## 3. `Engine` semantics for internal SSD vs removable drive (`src/engine.h`)
 
 Keep all existing properties (`driveRemovable`, `driveMounted`, `driveName`,
-`ejecting`, etc.) unchanged.
+etc.) unchanged.
 
 - Report `driveRemovable = false` when neither downloads nor films are on a
-  removable drive (defined as udisks-ejectable or USB).
+  removable drive (defined as removable or USB).
 - `driveMounted` and `driveName` stay truthful (a missing internal or network
   mount must still show).
-- The UI hides Eject and the drive-name footer prefix by `driveRemovable`; the
+- The UI hides the drive-name footer prefix by `driveRemovable`; the
   missing-drive banner follows `driveMounted`.
 
 ## 4. `Theme` fallback (`src/theme.h`)
@@ -165,7 +165,7 @@ Defaults are what a reader assumes when absent. `status` never waits on a
 traffic probe (it reads the last cached result). The CLI command is
 `echo-torrent` (or `$ECHO_APP_BIN`).
 
-Existing `driveRemovable` and `driveName` fields govern hiding Eject and the
+Existing `driveRemovable` and `driveName` fields govern hiding the
 drive-name prefix when `!driveRemovable`; `driveMounted` governs the missing-drive
 banner.
 

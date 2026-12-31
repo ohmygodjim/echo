@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include "keeper.h"
 #include "pending.h"
+#include "names.h"
 #include "prepare.h"
 #include "rpc_support.h"
 #include "rpcbackend.h"
@@ -147,22 +148,11 @@ struct Rig {
         QDir().mkpath(options.downloadDir);
         createEngineSettings(options, options.downloadDir);
         plug("one");
-        // udisks, as far as the helper can tell.
-        script("unmount", "echo \"$1\" >> '" + dir.filePath("unmounted") + "'\n"
-                          "printf '1 0 0:1 / / rw - btrfs x rw\\n' > '" + options.mountTable + "'\n");
-        options.unmountCommand = {dir.filePath("unmount")};
-        options.ejectEngineMs = 300;
-        options.ejectOthersMs = 300;
         daemon.listen(options.socketPath);
     }
     void script(const QString &name, const QString &body) {
         write(dir.filePath(name), "#!/bin/sh\n" + body.toUtf8());
         QFile::setPermissions(dir.filePath(name), QFile::ReadOwner | QFile::ExeOwner);
-    }
-    Prepare::Eject eject(Keeper &keeper) {
-        Held::askEject(options);
-        keeper.step();
-        return store().read().eject;
     }
     void plug(const QString &filesystem, int id = 50) {
         write(options.mountTable, QString("%1 1 251:999 / %2 rw - exfat %3 rw\n")
@@ -180,6 +170,35 @@ struct Rig {
             if (store().read().jobs.isEmpty())
                 return;
         }
+    }
+};
+
+// A /dev, /sys and udev of the test's own, for a block device 251:999 that
+// is /dev/sda1.
+struct Devices {
+    QTemporaryDir dir;
+    const Drive::Places before = Drive::places;
+    Devices() {
+        Drive::places = {dir.filePath("by-uuid"), dir.filePath("block"), dir.filePath("udev"),
+                         dir.filePath("classes")};
+        for (const char *folder : {"by-uuid", "block", "udev"})
+            QDir(dir.path()).mkdir(folder);
+        write(dir.filePath("sda1"), "");
+        QFile::link(dir.filePath("sda1"), dir.filePath("block/251:999"));
+    }
+    ~Devices() { Drive::places = before; }
+    // What udev leaves once it has read the file system; "" for one without a UUID.
+    void read(const QString &uuid) {
+        write(dir.filePath("udev/b251:999"), "");
+        if (!uuid.isEmpty())
+            QFile::link(dir.filePath("sda1"), dir.filePath("by-uuid/" + uuid));
+    }
+    // Plugged in anew: udev hasn't got to it.
+    void forget() {
+        QFile::remove(dir.filePath("udev/b251:999"));
+        for (const QString &name : QDir(dir.filePath("by-uuid")).entryList(QDir::AllEntries | QDir::System
+                                                                          | QDir::NoDotAndDotDot))
+            QFile::remove(dir.filePath("by-uuid/" + name));
     }
 };
 
@@ -587,6 +606,7 @@ private slots:
         QVERIFY(write(engine + "/torrents/" + QString(40, 'e') + ".magnet", "magnet:")); // no resume file yet
 
         rig.plug("one");
+        Keeper(rig.options).step();       // the helper has seen which drive it is
         QVERIFY(Held::hold(rig.options)); // there: nothing is touched
         QVERIFY(!QFileInfo::exists(Held::listFile(engine)));
         QVERIFY(!QFileInfo::exists(resume('e')));
@@ -656,6 +676,228 @@ private slots:
         QVERIFY(Drive::at("/media/A B", table).usable);
     }
 
+    void knowsNoIdentityUntilUdevHasReadTheDrive() {
+        Devices devices;
+        const QString table = devices.dir.filePath("mountinfo");
+        QVERIFY(write(table, "50 1 251:999 / /media/A rw - exfat /dev/sda1 rw\n"));
+        const auto at = [&table] { return Drive::at("/media/A", table); };
+        QVERIFY(at().usable);
+        QCOMPARE(at().uuid, QString());
+        devices.read("AAAA-0001");
+        QCOMPARE(at().uuid, QString("AAAA-0001"));
+        // Read, and it has none.
+        devices.forget();
+        devices.read({});
+        QCOMPARE(at().uuid, QString("exfat:/dev/sda1"));
+        // No udev to ask, as in the engine's unit: as before.
+        Drive::places.udev = devices.dir.filePath("none");
+        QCOMPARE(at().uuid, QString("exfat:/dev/sda1"));
+    }
+
+    void recordsNothingOfADriveStillBeingRead() {
+        Devices devices;
+        Rig rig;
+        const QString mount = rig.options.downloadMount;
+        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "a.bin", 500, 4)};
+        rig.plug("/dev/sda1");
+        Keeper keeper(rig.options);
+        keeper.step();
+        QVERIFY(!rig.store().read().known.contains(mount));
+        QVERIFY(!rig.store().read().drives.contains(mount));
+        devices.read("AAAA-0001");
+        keeper.step();
+        QCOMPARE(rig.store().read().known.value(mount), QString("AAAA-0001"));
+
+        rig.unplug();
+        keeper.step();
+        QCOMPARE(rig.store().read().drives.value(mount).uuid, QString("AAAA-0001"));
+        // Back, but not read yet: it waits.
+        devices.forget();
+        rig.plug("/dev/sda1", 51);
+        rig.daemon.did.clear();
+        keeper.step();
+        keeper.step();
+        QVERIFY2(rig.daemon.did.isEmpty(), qPrintable(rig.daemon.did.join(", ")));
+        QVERIFY(rig.store().read().drives.contains(mount));
+        devices.read("AAAA-0001");
+        rig.rounds(keeper);
+        QVERIFY2(rig.daemon.did.contains("start a"), qPrintable(rig.daemon.did.join(", ")));
+        QVERIFY(!rig.store().read().drives.contains(mount));
+    }
+
+    // 1.0 could record a drive by its device's name, which another drive may
+    // have now: such a record matches nothing with a UUID, and is kept.
+    void neverGivesARecordByDeviceNameToAnotherDrive() {
+        Devices devices;
+        Rig rig;
+        const QString mount = rig.options.downloadMount;
+        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "a.bin", 500, 0)};
+        rig.store().update([&](Prepare::State &s) {
+            s.drives[mount] = {"exfat:/dev/sda1", {QString(40, 'a')}};
+        });
+        rig.plug("/dev/sda1");
+        Keeper keeper(rig.options);
+        keeper.step(); // not read yet
+        devices.read("BBBB-0002");
+        keeper.step();
+        keeper.step();
+        QVERIFY2(rig.daemon.did.isEmpty(), qPrintable(rig.daemon.did.join(", ")));
+        QCOMPARE(rig.store().read().drives.value(mount).uuid, QString("exfat:/dev/sda1"));
+    }
+
+    // btrfs numbers its mounts itself: the device is told by the source.
+    void tellsABtrfsDriveByItsSource() {
+        Devices devices;
+        const QString table = devices.dir.filePath("mountinfo");
+        for (const char *source : {"/dev/sdz1", "/dev/mapper/a disk"}) {
+            const QString name = QString(source).contains("mapper") ? "dm-7" : "sdz1";
+            const QString in = devices.dir.filePath("classes/" + name);
+            QVERIFY(QDir().mkpath(in + "/dm"));
+            QVERIFY(write(in + "/dev", "251:999\n"));
+            if (name == "dm-7")
+                QVERIFY(write(in + "/dm/name", "a disk\n"));
+            QVERIFY(write(table, "50 1 0:71 /@home /media/A rw - btrfs "
+                                     + QString(source).replace(" ", "\\040").toUtf8() + " rw\n"));
+            devices.forget();
+            QVERIFY(Drive::at("/media/A", table).usable);
+            QCOMPARE(Drive::at("/media/A", table).uuid, QString()); // udev hasn't read it
+            QVERIFY(Drive::at("/media/A", table).unread);
+            devices.read("AAAA-0001");
+            QCOMPARE(Drive::at("/media/A", table).uuid, QString("AAAA-0001"));
+            QCOMPARE(Drive::at("/media/A", table).block, QString("251:999"));
+            // Pulled out: the mount stays a moment, the device doesn't.
+            QVERIFY(QDir(in).removeRecursively());
+            QVERIFY(Drive::at("/media/A", table).present && !Drive::at("/media/A", table).usable);
+        }
+    }
+
+    // A record that names no drive matches none: what is in it stays paused,
+    // and is kept until it runs again.
+    void neverResumesOntoADriveARecordDoesNotName() {
+        Rig rig;
+        const QString mount = rig.options.downloadMount, a(40, 'a'), b(40, 'b');
+        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "a.bin", 500, 0),
+                               torrent('b', rig.options.downloadDir, "b.bin", 500, 4)};
+        rig.store().update([&](Prepare::State &s) { s.drives[mount] = {QString(), {a}}; });
+        Keeper keeper(rig.options);
+        keeper.step();
+        keeper.step();
+        QVERIFY2(rig.daemon.did.isEmpty(), qPrintable(rig.daemon.did.join(", ")));
+        QCOMPARE(rig.store().read().drives.value(mount).resume, QStringList{a});
+    }
+
+    void resumesFromAnUnnamedRecordWhereTheFilesAre() {
+        Rig rig;
+        const QString mount = rig.options.downloadMount, a(40, 'a');
+        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "a.bin", 500, 0)};
+        rig.store().update([&](Prepare::State &s) { s.drives[mount] = {QString(), {a}}; });
+        Keeper keeper(rig.options);
+        keeper.step();
+        QVERIFY(rig.store().read().drives.contains(mount));
+        QVERIFY(write(rig.options.downloadDir + "/a.bin.part", QByteArray(100, 'a')));
+        keeper.step();
+        QVERIFY(!rig.store().read().drives.contains(mount));
+        QVERIFY(rig.store().read().find(a));
+    }
+
+    void neverNamesARecordOfAnUnknownDrive() {
+        Rig rig;
+        const QString mount = rig.options.downloadMount, a(40, 'a'), b(40, 'b');
+        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "a.bin", 500, 0),
+                               torrent('b', rig.options.downloadDir, "b.bin", 500, 4)};
+        Keeper keeper(rig.options);
+        keeper.step();
+        rig.store().update([&](Prepare::State &s) { s.drives[mount] = {QString(), {a}}; });
+        rig.unplug();
+        keeper.step();
+        QCOMPARE(rig.store().read().drives.value(mount).uuid, QString());
+        QCOMPARE(rig.store().read().drives.value(mount).resume, QStringList({a, b}));
+    }
+
+    void forgetsAnUnknownDrivesRecordOnceItsTorrentsRun() {
+        Rig rig;
+        const QString mount = rig.options.downloadMount;
+        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "a.bin", 500, 4)};
+        rig.store().update([&](Prepare::State &s) { s.drives[mount] = {QString(), {QString(40, 'a')}}; });
+        Keeper keeper(rig.options);
+        keeper.step();
+        QVERIFY(!rig.store().read().drives.contains(mount));
+    }
+
+    void fillsNothingOnADriveStillBeingRead() {
+        Devices devices;
+        Rig rig;
+        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "a.bin", 500, 0)};
+        rig.plug("/dev/sda1");
+        rig.queue('a');
+        Keeper keeper(rig.options);
+        rig.rounds(keeper, 5);
+        QVERIFY(!QFileInfo::exists(rig.options.downloadDir + "/a.bin.part"));
+        devices.read("AAAA-0001");
+        rig.rounds(keeper);
+        QCOMPARE(QFileInfo(rig.options.downloadDir + "/a.bin.part").size(), qint64(500));
+    }
+
+    void startsNoRenameOnADriveStillBeingRead() {
+        Devices devices;
+        Rig rig;
+        QJsonObject film = torrent('a', rig.options.downloadDir, "a.bin", 500, 0);
+        film.insert("left_until_done", 0);
+        rig.daemon.torrents = {film};
+        QVERIFY(write(rig.options.downloadDir + "/a.bin", QByteArray(500, 'a')));
+        rig.plug("/dev/sda1");
+        const Names::Store names(rig.options.configDir);
+        names.update([](Names::State &s) {
+            s.since = 1;
+            s.requests << Names::Request{QDateTime::currentMSecsSinceEpoch(), "rename", QString(40, 'a'), "New"};
+        });
+        Keeper keeper(rig.options);
+        keeper.step();
+        QVERIFY(names.read().journal.hash.isEmpty());
+        QVERIFY(!QFileInfo::exists(rig.options.downloadDir + "/New"));
+        QVERIFY2(rig.daemon.did.isEmpty(), qPrintable(rig.daemon.did.join(", ")));
+    }
+
+    // A rename under way is finished on the drive it was begun on. One that names
+    // no drive is finished only where the torrent's own files are.
+    void finishesARenameOnlyOnItsOwnDrive_data() {
+        QTest::addColumn<QString>("drive");
+        QTest::addColumn<qint64>("size");
+        QTest::addColumn<bool>("finishes");
+        QTest::newRow("the same drive") << "exfat:one" << qint64(1) << true;
+        QTest::newRow("another drive") << "exfat:two" << qint64(500) << false;
+        QTest::newRow("no drive named, the files are there") << "" << qint64(500) << true;
+        QTest::newRow("no drive named, other files are there") << "" << qint64(1) << false;
+    }
+
+    void finishesARenameOnlyOnItsOwnDrive() {
+        QFETCH(QString, drive);
+        QFETCH(qint64, size);
+        QFETCH(bool, finishes);
+        Rig rig;
+        const QString hash(40, 'a');
+        QJsonObject film = torrentOf('a', rig.options.downloadDir, {{"New/a.bin", 500, true}});
+        film.insert("name", "New");
+        film.insert("left_until_done", 0);
+        rig.daemon.torrents = {film};
+        QVERIFY(QDir().mkpath(rig.options.downloadDir + "/New"));
+        QVERIFY(write(rig.options.downloadDir + "/New/a.bin", QByteArray(size, 'a')));
+        const Names::Store names(rig.options.configDir);
+        names.update([&](Names::State &s) {
+            s.since = 1;
+            // Stopped by the helper, to be started again.
+            s.journal = {hash, rig.options.downloadDir, "Old", "New", false, false, true, false, drive};
+        });
+        Keeper keeper(rig.options);
+        keeper.step();
+        keeper.step();
+        QCOMPARE(rig.daemon.did.contains("start a"), finishes);
+        QCOMPARE(names.read().journal.hash, finishes ? QString() : hash);
+        if (!finishes) {
+            QVERIFY2(rig.daemon.did.isEmpty(), qPrintable(rig.daemon.did.join(", ")));
+        }
+    }
+
     // Another filesystem in the drive's place is not the drive.
     void anotherDriveInItsPlaceIsNotTheDrive() {
         Rig rig;
@@ -670,219 +912,6 @@ private slots:
         rig.plug("two", 51);
         QVERIFY(Held::hold(rig.options));
         QVERIFY(QFileInfo::exists(Held::listFile(engine)));
-    }
-
-    // Eject: what runs or waits there is stopped, the drive is unmounted, and
-    // exactly that comes back, however the next mount is numbered.
-    void ejectsTheDriveAndBringsBackWhatRan() {
-        Rig rig;
-        const QString dl = rig.options.downloadDir;
-        QJsonObject film = torrent('f', dl, "film.mkv", 500, 6);
-        film.insert("left_until_done", 0);
-        rig.daemon.torrents = {torrent('a', dl, "running.bin", 500, 4), torrent('p', dl, "paused.bin", 500, 0),
-                               torrent('q', dl, "queued.bin", 10000), film};
-        Keeper keeper(rig.options);
-        rig.queue('q');
-        keeper.step(); // filling
-        const Prepare::Eject answer = rig.eject(keeper);
-        QCOMPARE(answer.phase, QString("done"));
-        QCOMPARE(answer.drive, QString("drive"));
-        QCOMPARE(contents(rig.dir.filePath("unmounted")), QByteArray("one\n"));
-        QVERIFY(!rig.store().read().ejecting());
-        QVERIFY(rig.store().read().jobs.isEmpty());
-        QStringList resume = rig.store().read().drives.value(rig.options.downloadMount).resume;
-        resume.sort();
-        QCOMPARE(resume, (QStringList{QString(40, 'a'), QString(40, 'f'), QString(40, 'q')}));
-
-        rig.daemon.did.clear();
-        keeper.step();
-        QVERIFY(rig.daemon.did.isEmpty());
-        rig.plug("one", 50); // the kernel reuses the number
-        rig.rounds(keeper);
-        rig.daemon.did.sort();
-        QCOMPARE(rig.daemon.did,
-                 (QStringList{"start a", "start f", "start q", "verify a", "verify f", "verify q"}));
-    }
-
-    // Ejected, then mounted again while the engine was stopped: nothing holds on.
-    void anEjectDoesNotOutliveARemountWithTheEngineStopped() {
-        Rig rig;
-        qint64 pid = QCoreApplication::applicationPid();
-        rig.options.findDaemon = [&](const QString &) { return pid; };
-        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "a.bin", 500, 4)};
-        Keeper keeper(rig.options);
-        keeper.step();
-        QCOMPARE(rig.eject(keeper).phase, QString("done"));
-        pid = 0;
-        keeper.step();
-        rig.plug("one", 50);
-        pid = QCoreApplication::applicationPid();
-        rig.daemon.did.clear();
-        rig.rounds(keeper);
-        QVERIFY2(rig.daemon.did.contains("start a"), qPrintable(rig.daemon.did.join(", ")));
-    }
-
-    // A resume during an eject is refused in words, not taken and undone.
-    void refusesToResumeWhileEjecting() {
-        Rig rig;
-        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "a.bin", 500, 0)};
-        Fake unused;
-        Q_UNUSED(unused);
-        Session session(std::make_unique<RpcBackend>(rig.options));
-        QSignalSpy actions(&session.engine, &Engine::actionFinished);
-        session.start();
-        QTRY_COMPARE(session.torrents.count(), 1);
-        Held::askEject(rig.options);
-        session.torrents.resume(QString(40, 'a'));
-        QTRY_COMPARE(actions.size(), 1);
-        QVERIFY(!actions.last().at(1).toBool());
-        QCOMPARE(actions.last().at(2).toString(), QString("Echo is ejecting drive"));
-        QVERIFY(rig.daemon.did.isEmpty());
-        QVERIFY(rig.store().read().jobs.isEmpty());
-    }
-
-    // Mounted again before the answer is given: "safe to unplug" would be a
-    // memory, so it isn't said, by the window or by `echo-torrent eject`.
-    void neverCallsAMountedDriveSafe() {
-        Rig rig;
-        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "a.bin", 500, 0)};
-        Session session(std::make_unique<RpcBackend>(rig.options));
-        QSignalSpy actions(&session.engine, &Engine::actionFinished);
-        session.start();
-        QTRY_COMPARE(session.torrents.count(), 1);
-        // With no engine to ask, a round runs no event loop of its own, in
-        // which the window could give its answer before the drive is back.
-        RpcOptions alone = rig.options;
-        alone.findDaemon = [](const QString &) { return qint64(0); };
-        Keeper keeper(alone);
-        keeper.step();
-        session.engine.eject();
-        keeper.step();
-        QCOMPARE(rig.store().read().eject.phase, QString("done"));
-        rig.plug("one", 52);
-        QTRY_COMPARE(actions.size(), 1);
-        QVERIFY(!actions.last().at(1).toBool());
-        QCOMPARE(actions.last().at(2).toString(), QString("drive is mounted again, so don't unplug it"));
-    }
-
-    // With the films on a second drive, only the one the button names goes.
-    void ejectsOnlyTheDriveItNames() {
-        Rig rig;
-        rig.options.moviesMount = rig.dir.filePath("films");
-        rig.options.moviesDir = rig.options.moviesMount + "/Movies";
-        QDir().mkpath(rig.options.moviesDir);
-        write(rig.options.mountTable,
-              QString("50 1 251:999 / %1 rw - exfat one rw\n51 1 251:998 / %2 rw - exfat two rw\n")
-                  .arg(rig.options.downloadMount, rig.options.moviesMount).toUtf8());
-        Keeper keeper(rig.options);
-        keeper.step();
-        const Prepare::Eject answer = rig.eject(keeper);
-        QCOMPARE(answer.phase, QString("done"));
-        QCOMPARE(answer.drive, QString("drive"));
-        QCOMPARE(contents(rig.dir.filePath("unmounted")), QByteArray("one\n"));
-    }
-
-    // Another partition of the same disk is still mounted: it is named, left
-    // alone, and the disk isn't called safe to unplug.
-    void namesAnotherPartitionOfTheSameDisk_data() {
-        QTest::addColumn<QString>("other");
-        QTest::addColumn<QString>("phase");
-        QTest::newRow("the same disk") << "sda/sda2" << "others";
-        QTest::newRow("under encryption, on the same disk") << "dm-0" << "others";
-        QTest::newRow("another disk") << "sdb/sdb1" << "done";
-    }
-    void namesAnotherPartitionOfTheSameDisk() {
-        QFETCH(QString, other);
-        QFETCH(QString, phase);
-        Rig rig;
-        const QString devices = rig.dir.filePath("devices");
-        for (const char *folder : {"sda/sda1", "sda/sda2", "sda/sda3", "sdb/sdb1", "dm-0/slaves"})
-            QVERIFY(QDir().mkpath(devices + "/" + folder));
-        for (const char *part : {"sda/sda1", "sda/sda2", "sda/sda3", "sdb/sdb1"})
-            QVERIFY(write(devices + "/" + part + "/partition", "1"));
-        QVERIFY(QFile::link(devices + "/sda/sda3", devices + "/dm-0/slaves/sda3"));
-        rig.options.sysDevices = rig.dir.filePath("block");
-        QVERIFY(QDir().mkpath(rig.options.sysDevices));
-        QVERIFY(QFile::link(devices + "/sda/sda1", rig.options.sysDevices + "/251:999"));
-        QVERIFY(QFile::link(devices + "/" + other, rig.options.sysDevices + "/251:998"));
-        const QString rest = "51 1 251:998 / /run/media/me/My\\040Photos rw - ext4 two rw\n";
-        write(rig.options.mountTable,
-              (QString("50 1 251:999 / %1 rw - exfat one rw\n").arg(rig.options.downloadMount) + rest).toUtf8());
-        // udisks takes away only what it was asked for.
-        write(rig.dir.filePath("left"), ("1 0 0:1 / / rw - btrfs x rw\n" + rest).toUtf8());
-        QFile::remove(rig.dir.filePath("unmount"));
-        rig.script("unmount", "echo \"$1\" >> '" + rig.dir.filePath("unmounted") + "'\ncp '"
-                                  + rig.dir.filePath("left") + "' '" + rig.options.mountTable + "'\n");
-        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "a.bin", 500, 4)};
-        Keeper keeper(rig.options);
-        keeper.step();
-        const Prepare::Eject answer = rig.eject(keeper);
-        QCOMPARE(answer.phase, phase);
-        QCOMPARE(answer.detail, phase == "others" ? QString("My Photos") : QString());
-        QCOMPARE(contents(rig.dir.filePath("unmounted")), QByteArray("one\n"));
-        // Gone either way, so what ran waits for it.
-        QCOMPARE(rig.store().read().drives.value(rig.options.downloadMount).resume, QStringList{QString(40, 'a')});
-    }
-
-    // Another program is named, the drive stays, and what ran goes on.
-    void namesAnotherProgramAndLeavesTheDrive() {
-        Rig rig;
-        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "a.bin", 500, 4)};
-        QProcess other;
-        other.setWorkingDirectory(rig.options.downloadDir);
-        other.start("sleep", {"30"});
-        QVERIFY(other.waitForStarted());
-        Keeper keeper(rig.options);
-        keeper.step();
-        const Prepare::Eject answer = rig.eject(keeper);
-        QCOMPARE(answer.phase, QString("busy"));
-        QCOMPARE(answer.detail, QString("sleep"));
-        QVERIFY(!QFileInfo::exists(rig.dir.filePath("unmounted")));
-        rig.rounds(keeper);
-        QVERIFY2(rig.daemon.did.contains("start a"), qPrintable(rig.daemon.did.join(", ")));
-        other.kill();
-        other.waitForFinished();
-    }
-
-    // An engine that keeps a stopped torrent's file open is restarted, and the
-    // drive is only unmounted once nothing is open.
-    void restartsAnEngineThatKeepsAFileOpen() {
-        Rig rig;
-        const QString part = rig.options.downloadDir + "/a.bin.part";
-        QVERIFY(write(part, "x"));
-        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "a.bin", 500, 4)};
-        QProcess engine;
-        engine.start("sh", {"-c", "exec 3>>\"$0\"; exec sleep 30", part});
-        QVERIFY(engine.waitForStarted());
-        const QString pidFile = rig.dir.filePath("pid");
-        QVERIFY(write(pidFile, QByteArray::number(engine.processId())));
-        rig.options.findDaemon = [pidFile](const QString &) { return contents(pidFile).trimmed().toLongLong(); };
-        // The new one has nothing open (it is this test, which answers as before).
-        rig.script("restart", "kill " + QString::number(engine.processId()) + "\n"
-                              "echo " + QString::number(QCoreApplication::applicationPid()) + " > '" + pidFile + "'\n");
-        rig.options.restartCommand = {rig.dir.filePath("restart")};
-        QTest::qWait(200);
-        Keeper keeper(rig.options);
-        keeper.step();
-        QCOMPARE(rig.eject(keeper).phase, QString("done"));
-        QTRY_COMPARE(engine.state(), QProcess::NotRunning);
-        QVERIFY(QFileInfo::exists(rig.dir.filePath("unmounted")));
-    }
-
-    // A web seed's late answers are written even once its torrent is stopped,
-    // so the engine is restarted though it holds nothing when looked at.
-    void restartsTheEngineWhenAWebSeedMayStillAnswer() {
-        Rig rig;
-        QJsonObject seeded = torrent('a', rig.options.downloadDir, "a.bin", 500, 4);
-        seeded.insert("webseeds", QJsonArray{"http://example.invalid/a.bin"});
-        rig.daemon.torrents = {seeded};
-        rig.script("restart", "test -e '" + rig.dir.filePath("unmounted") + "' || touch '"
-                                  + rig.dir.filePath("restarted") + "'\n");
-        rig.options.restartCommand = {rig.dir.filePath("restart")};
-        Keeper keeper(rig.options);
-        keeper.step();
-        QCOMPARE(rig.eject(keeper).phase, QString("done"));
-        QVERIFY(QFileInfo::exists(rig.dir.filePath("restarted")));
     }
 
     // A finished film isn't resumed, and mustn't go on saying its data is gone.
@@ -970,6 +999,79 @@ private slots:
         QVERIFY(!rig.store().read().find(b));
     }
 
+    // A drive whose identity isn't known is neither the one that was lost nor
+    // a name to write down.
+    void theWindowMatchesNoDriveItCannotTell() {
+        Devices devices;
+        Rig rig;
+        const QString mount = rig.options.downloadMount;
+        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "running.bin", 500, 4)};
+        rig.store().update([&](Prepare::State &s) { s.known.insert(mount, "AAAA-0001"); });
+        rig.plug("/dev/sda1"); // and udev never reads it
+        Session session(std::make_unique<RpcBackend>(rig.options));
+        QSignalSpy back(&session.engine, &Engine::driveReturned);
+        session.start();
+        QTRY_COMPARE(session.torrents.count(), 1);
+        QTRY_VERIFY(session.engine.driveMounted());
+        rig.unplug();
+        QTRY_VERIFY(rig.daemon.did.contains("stop a"));
+        QCOMPARE(rig.store().read().drives.value(mount).resume, QStringList{QString(40, 'a')});
+        QCOMPARE(rig.store().read().drives.value(mount).uuid, QString());
+        rig.plug("other", 60);
+        QTRY_VERIFY(session.engine.driveMounted());
+        QCOMPARE(back.size(), 0);
+    }
+
+    void theWindowNamesNoRecordThatNamesNone() {
+        Rig rig;
+        const QString mount = rig.options.downloadMount;
+        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "running.bin", 500, 4)};
+        Session session(std::make_unique<RpcBackend>(rig.options));
+        session.start();
+        QTRY_COMPARE(session.torrents.count(), 1);
+        QTRY_VERIFY(session.engine.driveMounted());
+        rig.store().update([&](Prepare::State &s) { s.drives[mount] = {QString(), {}}; });
+        rig.unplug();
+        QTRY_VERIFY(rig.daemon.did.contains("stop a"));
+        QCOMPARE(rig.store().read().drives.value(mount).resume, QStringList{QString(40, 'a')});
+        QCOMPARE(rig.store().read().drives.value(mount).uuid, QString());
+    }
+
+    void anEngineStartHoldsForADriveItCannotTell_data() {
+        QTest::addColumn<QString>("known");
+        QTest::addColumn<QString>("recorded");
+        QTest::addColumn<QString>("read"); // empty: udev hasn't
+        QTest::addColumn<bool>("holds");
+        QTest::newRow("never seen, not read yet") << "" << "" << "" << true;
+        QTest::newRow("never seen, read") << "" << "" << "AAAA-0001" << false;
+        QTest::newRow("only a record, of another") << "" << "BBBB-0002" << "AAAA-0001" << true;
+        QTest::newRow("only a record, of this one") << "" << "AAAA-0001" << "AAAA-0001" << false;
+        QTest::newRow("seen, another") << "BBBB-0002" << "" << "AAAA-0001" << true;
+    }
+
+    void anEngineStartHoldsForADriveItCannotTell() {
+        QFETCH(QString, known);
+        QFETCH(QString, recorded);
+        QFETCH(QString, read);
+        QFETCH(bool, holds);
+        Devices devices;
+        Rig rig;
+        const QString engine = rig.options.engineDir, hash(40, 'a');
+        QVERIFY(QDir().mkpath(engine + "/torrents") && QDir().mkpath(engine + "/resume"));
+        QVERIFY(write(engine + "/torrents/" + hash + ".magnet", "magnet:"));
+        rig.store().update([&](Prepare::State &s) {
+            if (!known.isEmpty())
+                s.known.insert(rig.options.downloadMount, known);
+            if (!recorded.isEmpty())
+                s.drives[rig.options.downloadMount] = {recorded, {}};
+        });
+        rig.plug("/dev/sda1");
+        if (!read.isEmpty())
+            devices.read(read);
+        QVERIFY(Held::hold(rig.options));
+        QCOMPARE(QFileInfo::exists(Held::listFile(engine)), holds);
+    }
+
     void saysWhenTheDriveIsBack() {
         Rig rig;
         rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "running.bin", 500, 4)};
@@ -1017,411 +1119,6 @@ private slots:
         QVERIFY(!vpnRecreated(options));
         QVERIFY(write(dir.filePath("run/vpn-ifindex"), "4242"));
         QVERIFY(vpnRecreated(options));
-    }
-
-    void theEngineIsHeldToTheTunnel() {
-        const QByteArray unit = contents(repo + "/share/system/echo-torrent-engine.service.in");
-        QVERIFY(unit.contains("\nRestrictNetworkInterfaces=surfshark0\n"));
-        QVERIFY(unit.contains("\nExecStart=@BINARY@ confine @ENGINE@ "));
-        QVERIFY(unit.contains("\nTimeoutStopSec=60\n"));
-        QVERIFY(unit.contains("\nRuntimeDirectory=echo-torrent-engine\n"));
-        // Without it the daemon is killed the first time it asks for free space.
-        QVERIFY(unit.contains("\nSystemCallFilter=quotactl\n"));
-        for (const char *line : {"ProtectHome=tmpfs", "ProtectSystem=strict", "TemporaryFileSystem=/run:ro",
-                                 "PrivatePIDs=yes", "NoNewPrivileges=yes", "CapabilityBoundingSet=",
-                                 "PrivateDevices=yes", "PrivateTmp=yes", "# @SANDBOX@"})
-            QVERIFY2(unit.contains("\n" + QByteArray(line) + "\n"), line);
-        QVERIFY(unit.contains("\nSystemCallErrorNumber=EPERM\n"));
-        QVERIFY(!unit.contains("\nBindsTo="));
-        // Only the table's own unit: nothing that would take the engine down with the VPN.
-        QCOMPARE(unit.count("\nRequires="), 1);
-        QVERIFY(unit.contains("\nRequires=echo-torrent-engine-lock.service\n"));
-    }
-
-    void thePolkitRuleIsNarrow() {
-        QByteArray rule = contents(repo + "/share/system/49-echo-torrent-engine.rules.in");
-        rule.replace("@USER@", "somebody");
-        QJSEngine engine;
-        engine.evaluate("var rules = []; var polkit = {Result: {YES: 'yes'}, addRule: function(r) { rules.push(r) }};"
-                        "function ask(user, id, unit, verb) { var a = {id: id, lookup: function(k) {"
-                        " return k === 'unit' ? unit : verb }}; return rules[0](a, {user: user}) || 'no' }");
-        QVERIFY(!engine.evaluate(QString::fromUtf8(rule)).isError());
-        const auto ask = [&](const QString &user, const QString &unit, const QString &verb,
-                             const QString &id = "org.freedesktop.systemd1.manage-units") {
-            return engine.globalObject().property("ask").call({user, id, unit, verb}).toString();
-        };
-        const QString unit = "echo-torrent-engine.service";
-        for (const char *verb : {"start", "stop", "restart"})
-            QCOMPARE(ask("somebody", unit, verb), QString("yes"));
-        QCOMPARE(ask("somebody", unit, "reload"), QString("no"));
-        QCOMPARE(ask("another", unit, "start"), QString("no"));
-        QCOMPARE(ask("somebody", "sshd.service", "start"), QString("no"));
-        QCOMPARE(ask("somebody", unit, "start", "org.freedesktop.systemd1.manage-unit-files"), QString("no"));
-    }
-
-    void theDispatcherRestartsOnlyForTheTunnelComingUp() {
-        QTemporaryDir dir;
-        QVERIFY(write(dir.filePath("systemctl"), "#!/bin/sh\necho \"$@\" >>\"$(dirname \"$0\")/asked\"\n"));
-        QVERIFY(QFile::setPermissions(dir.filePath("systemctl"), QFile::ReadOwner | QFile::ExeOwner));
-        QVERIFY(write(dir.filePath("nmcli"), "#!/bin/sh\nexit 1\n"));
-        QVERIFY(QFile::setPermissions(dir.filePath("nmcli"), QFile::ReadOwner | QFile::ExeOwner));
-        const auto run = [&](const QStringList &arguments) {
-            QProcess script;
-            QProcessEnvironment env;
-            env.insert("PATH", dir.path() + ":/usr/bin");
-            script.setProcessEnvironment(env);
-            script.start(repo + "/share/system/90-echo-torrent-engine", arguments);
-            QVERIFY(script.waitForFinished(5000));
-            QCOMPARE(script.exitCode(), 0);
-        };
-        run({"wlan0", "up"});
-        run({"surfshark0", "down"});
-        run({"surfshark0; reboot", "up"});
-        QVERIFY(!QFileInfo::exists(dir.filePath("asked")));
-        run({"surfshark0", "up"});
-        QCOMPARE(contents(dir.filePath("asked")), QByteArray("--no-block try-restart echo-torrent-engine.service\n"));
-    }
-
-    void theDispatcherTakesTheTunnelsResolvers() {
-        QTemporaryDir dir;
-        const QString conf = dir.filePath("resolv.conf");
-        // The script as installed, but for the file it writes.
-        QByteArray script = contents(repo + "/share/system/90-echo-torrent-engine");
-        QVERIFY(script.contains("\nconf=/etc/echo-torrent/resolv.conf\n"));
-        script.replace("\nconf=/etc/echo-torrent/resolv.conf\n", "\nconf=" + conf.toUtf8() + "\n");
-        QVERIFY(write(dir.filePath("dispatcher"), script));
-        QVERIFY(write(dir.filePath("systemctl"), "#!/bin/sh\nexit 0\n"));
-        QVERIFY(write(dir.filePath("nmcli"), "#!/bin/sh\ncat \"$(dirname \"$0\")/dns\"\n"));
-        for (const char *name : {"systemctl", "nmcli"})
-            QVERIFY(QFile::setPermissions(dir.filePath(name), QFile::ReadOwner | QFile::ExeOwner));
-        const QByteArray shipped = contents(repo + "/share/system/resolv.conf");
-        QVERIFY(write(conf, shipped));
-        const auto up = [&](const QByteArray &dns) {
-            write(dir.filePath("dns"), dns);
-            QProcess process;
-            QProcessEnvironment env;
-            env.insert("PATH", dir.path() + ":/usr/bin");
-            process.setProcessEnvironment(env);
-            process.start("/bin/sh", {dir.filePath("dispatcher"), "surfshark0", "up"});
-            QVERIFY(process.waitForFinished(5000));
-            QCOMPARE(process.exitCode(), 0);
-        };
-        // Nothing usable: private, loopback, shared, multicast, malformed, IPv6.
-        for (const char *bad : {"", "10.14.0.1", "127.0.0.53 | 192.168.1.1 | 172.20.0.1", "100.64.0.2 | 169.254.1.1",
-                                "224.0.0.1 | 255.255.255.255 | 0.0.0.0", "1.2.3 | 1.2.3.4.5 | 256.1.1.1 | 01.2.3.4",
-                                "2606\\:4700\\:\\:1111", "8.8.8.8;reboot", "$(reboot) *"}) {
-            up(bad);
-            QCOMPARE(contents(conf), shipped);
-        }
-        QVERIFY(!QFileInfo::exists(conf + ".previous"));
-        const QByteArray head = "# From surfshark0, by 90-echo-torrent-engine.\n";
-        const QByteArray tail = "options edns0 timeout:3 attempts:2\n";
-        up("9.9.9.9 | 192.168.1.1 | 149.112.112.112\n");
-        const QByteArray learned = head + "nameserver 9.9.9.9\nnameserver 149.112.112.112\n"
-                                          "nameserver 162.252.172.57\n" + tail;
-        QCOMPARE(contents(conf), learned);
-        QCOMPARE(contents(conf + ".previous"), shipped);
-        QVERIFY(QFileInfo(conf).permissions() & QFile::ReadOther);
-        up("9.9.9.9 | 149.112.112.112\n"); // again: nothing changes
-        QCOMPARE(contents(conf), learned);
-        QCOMPARE(contents(conf + ".previous"), shipped);
-        QCOMPARE(QDir(dir.path()).entryList({"resolv.conf*"}, QDir::Files).size(), 2);
-
-        // Running the installer again keeps them, and they don't make the files
-        // Echo installed look old: that is told from what Echo carries.
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.insert("DESTDIR", dir.filePath("root"));
-        env.insert("HOME", "/home/somebody");
-        const auto install = [&] {
-            QProcess process;
-            process.setProcessEnvironment(env);
-            process.start(repo + "/bin/install-system", {"--yes", "--binary", ECHO_APP_BINARY});
-            QVERIFY(process.waitForFinished(20000));
-            QVERIFY2(process.exitCode() == 0, process.readAllStandardError());
-        };
-        install();
-        const QString installed = dir.filePath("root/etc/echo-torrent/resolv.conf");
-        QCOMPARE(contents(installed), shipped);
-        QVERIFY(write(installed, learned));
-        install();
-        QCOMPARE(contents(installed), learned);
-        QCOMPARE(contents(dir.filePath("root/etc/echo-torrent/system-revision")).trimmed(),
-                 Update::systemRevision(repo).toLatin1());
-    }
-
-    void installingTakesTheServersOfATunnelThatIsUp() {
-        QTemporaryDir dir;
-        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
-        QVERIFY(QDir().mkpath(home) && QDir().mkpath(dir.filePath("bin")));
-        for (const auto &[name, script] : {std::pair{"nmcli", "#!/bin/sh\necho '9.9.9.9 | 192.168.1.1'\n"},
-                                           std::pair{"systemctl", "#!/bin/sh\n[ $1 = is-active ] && exit 3\nexit 0\n"}}) {
-            QVERIFY(write(dir.filePath("bin/") + name, script));
-            QVERIFY(QFile::setPermissions(dir.filePath("bin/") + name, QFile::ReadOwner | QFile::ExeOwner));
-        }
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.insert("DESTDIR", dir.filePath("root"));
-        env.insert("HOME", home);
-        env.insert("ECHO_INSTALL_TRIAL", "1");
-        env.insert("PATH", dir.filePath("bin") + ":" + env.value("PATH"));
-        QProcess process;
-        process.setProcessEnvironment(env);
-        process.start(repo + "/bin/install-system", {"--yes", "--binary", "/usr/bin/true"});
-        QVERIFY(process.waitForFinished(20000));
-        QCOMPARE(process.exitCode(), 0);
-        const QByteArray conf = contents(dir.filePath("root/etc/echo-torrent/resolv.conf"));
-        QVERIFY2(conf.startsWith("# From surfshark0, by 90-echo-torrent-engine.\nnameserver 9.9.9.9\n"), conf.constData());
-        QVERIFY(!conf.contains("192.168"));
-        QVERIFY(!QFileInfo::exists(dir.filePath("root/etc/echo-torrent/resolv.conf.previous")));
-    }
-
-    // "Finish update" runs the installer as `cmake --install` lays it out beside
-    // the app, where only the installer itself is executable.
-    void theInstallerWorksAsInstalledBesideTheApp() {
-        QTemporaryDir dir;
-        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
-        const QString installed = dir.filePath("lib/echo-torrent/system");
-        QVERIFY(QDir().mkpath(home) && QDir().mkpath(dir.filePath("bin")));
-        QVERIFY(QDir().mkpath(installed + "/bin") && QDir().mkpath(installed + "/share/system"));
-        QVERIFY(QFile::copy(repo + "/bin/install-system", installed + "/bin/install-system"));
-        for (const QString &name : QDir(repo + "/share/system").entryList(QDir::Files)) {
-            const QString copy = installed + "/share/system/" + name;
-            QVERIFY(QFile::copy(repo + "/share/system/" + name, copy));
-            QVERIFY(QFile::setPermissions(copy, QFile::ReadOwner | QFile::WriteOwner));
-        }
-        for (const auto &[name, script] : {std::pair{"nmcli", "#!/bin/sh\necho 9.9.9.9\n"},
-                                           std::pair{"systemctl", "#!/bin/sh\n[ $1 = is-active ] && exit 3\nexit 0\n"}}) {
-            QVERIFY(write(dir.filePath("bin/") + name, script));
-            QVERIFY(QFile::setPermissions(dir.filePath("bin/") + name, QFile::ReadOwner | QFile::ExeOwner));
-        }
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.insert("DESTDIR", dir.filePath("root"));
-        env.insert("HOME", home);
-        env.insert("ECHO_INSTALL_TRIAL", "1");
-        env.insert("PATH", dir.filePath("bin") + ":" + env.value("PATH"));
-        QProcess process;
-        process.setProcessEnvironment(env);
-        const auto run = [&] {
-            process.start(installed + "/bin/install-system", {"--yes", "--binary", "/usr/bin/true"});
-            QVERIFY(process.waitForFinished(20000));
-        };
-        run();
-        QByteArray said = process.readAllStandardError();
-        QVERIFY2(process.exitCode() == 0, said.constData());
-        QVERIFY(contents(dir.filePath("root/etc/echo-torrent/resolv.conf")).contains("nameserver 9.9.9.9\n"));
-        // Stopped halfway, it still cleans up after itself without stumbling.
-        QVERIFY(QFile::remove(installed + "/share/system/resolv.conf"));
-        run();
-        said = process.readAllStandardError();
-        QVERIFY(process.exitCode() != 0);
-        QVERIFY2(!said.contains("not found"), said.constData());
-    }
-
-    void installsAndUninstallsIntoAFolder() {
-        QTemporaryDir dir;
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.insert("DESTDIR", dir.filePath("root"));
-        env.insert("HOME", "/home/somebody");
-        const auto run = [&](const QString &script, const QStringList &arguments) {
-            QProcess process;
-            process.setProcessEnvironment(env);
-            process.start(repo + "/bin/" + script, arguments);
-            QVERIFY(process.waitForFinished(20000));
-            QVERIFY2(process.exitCode() == 0, process.readAllStandardError().constData());
-        };
-        const QString unit = dir.filePath("root/etc/systemd/system/echo-torrent-engine.service");
-        run("install-system", {"--dry-run", "--binary", "/usr/bin/true"});
-        QVERIFY(!QFileInfo::exists(dir.filePath("root")));
-        run("install-system", {"--yes", "--binary", "/usr/bin/true"});
-        const QByteArray first = contents(unit);
-        run("install-system", {"--yes", "--binary", "/usr/bin/true"});
-        QCOMPARE(contents(unit), first);
-        QVERIFY(first.contains("ExecStartPre=/usr/bin/true engine-check\n"));
-        // The second lock: loaded before the engine and required by it.
-        QVERIFY(first.contains("ExecStartPre=+/usr/lib/echo-torrent/engine-lock load\n"));
-        QVERIFY(first.contains("ExecStopPost=-+/usr/lib/echo-torrent/engine-lock drop\n"));
-        QVERIFY(first.contains("Requires=echo-torrent-engine-lock.service\n"));
-        const QString lock = dir.filePath("root/usr/lib/echo-torrent/engine-lock");
-        QVERIFY(QFileInfo(lock).isExecutable());
-        QVERIFY(QFileInfo::exists(dir.filePath("root/etc/systemd/system/echo-torrent-engine-lock.service")));
-        QVERIFY(first.contains("-g /home/somebody/.config/echo-torrent/engine "));
-        for (const char *name : {"@HOME@", "@USER@", "@BINARY@", "@RESOLVCONF@"})
-            QVERIFY(!first.contains(name));
-        QVERIFY(QFileInfo(dir.filePath("root/etc/NetworkManager/dispatcher.d/90-echo-torrent-engine")).isExecutable());
-        QVERIFY(QFileInfo::exists(dir.filePath("root/etc/polkit-1/rules.d/49-echo-torrent-engine.rules")));
-        QVERIFY(QFileInfo::exists(dir.filePath("root/etc/echo-torrent/resolv.conf")));
-        run("uninstall-system", {"--yes"});
-        run("uninstall-system", {"--yes"});
-        QVERIFY(!QFileInfo::exists(unit));
-        QVERIFY(!QFileInfo::exists(lock));
-        QVERIFY(!QFileInfo::exists(dir.filePath("root/etc/systemd/system/echo-torrent-engine-lock.service")));
-        QVERIFY(!QFileInfo::exists(dir.filePath("root/etc/echo-torrent")));
-    }
-
-    void anEngineThatWontStartGetsTheOldFilesBack_data() {
-        QTest::addColumn<QString>("fails");
-        // try-restart itself fails, or the engine dies just after it.
-        QTest::newRow("refused") << "[ $1 = try-restart ] && { echo failed >\"$state\"; exit 1; }";
-        QTest::newRow("dies") << "[ $1 = try-restart ] && echo activating >\"$state\"";
-        // reset-failed exits 1 for a unit systemd has unloaded.
-        QTest::newRow("dies, nothing to reset") << "[ $1 = reset-failed ] && exit 1\n"
-            "[ $1 = try-restart ] && echo activating >\"$state\"";
-        // Up for a few seconds first.
-        QTest::newRow("dies later") << "[ $1 = try-restart ] && echo 8 >\"$state.left\"\n"
-            "if [ $1 = show ] && [ -e \"$state.left\" ]; then\n"
-            "  n=$(cat \"$state.left\"); echo $((n - 1)) >\"$state.left\"\n"
-            "  [ $n -le 1 ] && { rm \"$state.left\"; echo activating >\"$state\"; }\nfi";
-        QTest::newRow("stopped, dies") << "[ $1 = start ] && { if grep -qx old \"$UNIT\"; then echo active >\"$state\"; "
-                                          "else echo activating >\"$state\"; fi; exit 0; }";
-        QTest::newRow("stopped, works") << "[ $1 = start ] && { echo active >\"$state\"; exit 0; }";
-        QTest::newRow("works") << "";
-    }
-
-    void anEngineThatWontStartGetsTheOldFilesBack() {
-        QFETCH(QString, fails);
-        QTemporaryDir dir;
-        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
-        QVERIFY(QDir().mkpath(home) && QDir().mkpath(dir.filePath("bin")));
-        // Each start notes what it was started with: the drop-in's command, and what
-        // the folder of settings it names holds.
-        const QString systemctl = "#!/bin/sh\nstate=\"$(dirname \"$0\")/state\"\necho \"$@\" >>\"$(dirname \"$0\")/asked\"\n"
-            "if [ $1 = start ]; then\n"
-            "  d=\"$DESTDIR/run/systemd/system/echo-torrent-engine.service.d\"\n"
-            "  g=$(sed -n 's/.* -g \\([^ ]*\\) .*/\\1/p' \"$d/50-trial.conf\" 2>/dev/null)\n"
-            "  echo \"folder=$g holds=$(ls \"$g\" 2>/dev/null) $(cat \"$g/settings.json\" 2>/dev/null)\" | tr '\\n' ' ' "
-            ">>\"$(dirname \"$0\")/apart\"\n  echo >>\"$(dirname \"$0\")/apart\"\nfi\n"
-            + fails + "\ncase $1 in\nis-active) [ \"$(cat \"$state\")\" = active ] ;;\nshow) cat \"$state\" ;;\n"
-                      "restart) echo active >\"$state\" ;;\nstop) echo inactive >\"$state\" ;;\nesac\n";
-        const QString row = QTest::currentDataTag();
-        const bool stopped = row.startsWith("stopped");
-        QVERIFY(write(dir.filePath("bin/systemctl"), systemctl.toUtf8()));
-        QVERIFY(QFile::setPermissions(dir.filePath("bin/systemctl"), QFile::ReadOwner | QFile::ExeOwner));
-        QVERIFY(write(dir.filePath("bin/state"), stopped ? "inactive\n" : "active\n"));
-        const QString root = dir.filePath("root");
-        const QStringList old{"/etc/systemd/system/echo-torrent-engine.service", "/etc/echo-torrent/folders.json",
-                              "/etc/echo-torrent/resolv.conf", "/etc/echo-torrent/system-revision"};
-        const QString engine = home + "/.config/echo-torrent/engine";
-        QVERIFY(QDir().mkpath(engine + "/resume") && QDir().mkpath(engine + "/torrents"));
-        const QByteArray settings = R"({"rpc-bind-address":"unix:/run/echo-torrent-engine/rpc.sock","peer-port":1})";
-        QVERIFY(write(engine + "/settings.json", settings));
-        QVERIFY(write(engine + "/resume/a.resume", "d6:pausedi0ee"));
-        QVERIFY(write(engine + "/torrents/a.torrent", "torrent"));
-        const auto before = [&](const QString &file) {
-            return file.endsWith(".service")
-                ? "old\n[Service]\nExecStart=/a/echo-torrent confine /a/engine -f -g " + engine.toUtf8() + " --log-level=warn\n"
-                : QByteArray("old\n");
-        };
-        for (const QString &file : old) {
-            QVERIFY(QDir().mkpath(QFileInfo(root + file).path()));
-            QVERIFY(write(root + file, before(file)));
-        }
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.insert("DESTDIR", root);
-        env.insert("HOME", home);
-        env.insert("ECHO_INSTALL_TRIAL", "1");
-        env.insert("ECHO_INSTALL_SETTLE", row == "dies later" ? "12" : "1");
-        env.insert("UNIT", root + old.first());
-        env.insert("PATH", dir.filePath("bin") + ":" + env.value("PATH"));
-        QProcess process;
-        process.setProcessEnvironment(env);
-        process.start(repo + "/bin/install-system", {"--yes", "--binary", "/usr/bin/true"});
-        QVERIFY(process.waitForFinished(40000));
-        const bool worked = row == "works" || row == "stopped, works";
-        QCOMPARE(process.exitCode() == 0, worked);
-        for (const QString &file : old)
-            QCOMPARE(contents(root + file) == before(file), !worked);
-        // A file that wasn't there before isn't left behind.
-        QCOMPARE(QFileInfo::exists(root + "/etc/polkit-1/rules.d/49-echo-torrent-engine.rules"), worked);
-        QCOMPARE(contents(dir.filePath("bin/asked")).contains("\nrestart echo-torrent-engine.service\n"),
-                 !worked && !stopped);
-        QCOMPARE(contents(dir.filePath("bin/state")), QByteArray(stopped ? "inactive\n" : "active\n"));
-        // A stopped engine was never started on the user's own torrents: both
-        // times on a folder that holds its settings alone, on another socket.
-        const QByteArray apart = contents(dir.filePath("bin/apart"));
-        QCOMPARE(apart.count('\n'), stopped ? 2 : 0);
-        for (const QByteArray &line : apart.split('\n')) {
-            if (line.isEmpty())
-                continue;
-            QVERIFY2(line.startsWith("folder=" + engine.toUtf8() + "/trial."), line.constData());
-            QVERIFY2(line.contains(" holds=settings.json "), line.constData());
-            QVERIFY2(line.contains("trial.sock") && !line.contains("rpc.sock"), line.constData());
-        }
-        QCOMPARE(contents(engine + "/settings.json"), settings);
-        QCOMPARE(contents(engine + "/resume/a.resume"), QByteArray("d6:pausedi0ee"));
-        QCOMPARE(QDir(engine).entryList(QDir::AllEntries | QDir::NoDotAndDotDot, QDir::Name),
-                 (QStringList{"resume", "settings.json", "torrents"}));
-        QVERIFY(!QFileInfo::exists(root + "/run/systemd/system/echo-torrent-engine.service.d"));
-        QVERIFY(QDir(root + "/etc/echo-torrent").entryList({"before.*"}, QDir::Dirs).isEmpty());
-    }
-
-    // Only checked folders reach root's unit, and a drive is given whole.
-    void theInstallerLetsTheEngineIntoCheckedFoldersOnly() {
-        QTemporaryDir dir;
-        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
-        QVERIFY(QDir().mkpath(home + "/.config/echo-torrent"));
-        QVERIFY(QDir().mkpath(home + "/.ssh"));
-        QVERIFY(QDir().mkpath(home + "/Down loads"));
-        QVERIFY(QFile::link(home + "/.ssh", home + "/innocent"));
-        const QString config = home + "/.config/echo-torrent/echo-torrent.json";
-        const QString unit = dir.filePath("root/etc/systemd/system/echo-torrent-engine.service");
-        const QString folders = dir.filePath("root/etc/echo-torrent/folders.json");
-        const auto install = [&](const QString &json) {
-            QDir(dir.filePath("root")).removeRecursively();
-            write(config, json.toUtf8());
-            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-            env.insert("DESTDIR", dir.filePath("root"));
-            env.insert("HOME", home);
-            QProcess process;
-            process.setProcessEnvironment(env);
-            process.start(repo + "/bin/install-system", {"--yes", "--binary", "/usr/bin/true"});
-            return process.waitForFinished(20000) && process.exitCode() == 0;
-        };
-        const auto allowed = [&] {
-            QStringList list;
-            const QJsonArray found = QJsonDocument::fromJson(contents(folders)).object().value("writable").toArray();
-            for (const QJsonValue &value : found)
-                list << value.toString();
-            return list;
-        };
-
-        // Saying no is a cancelled step (130), not a failed one, and writes nothing.
-        QProcess asked;
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.insert("DESTDIR", dir.filePath("declined"));
-        env.insert("HOME", home);
-        asked.setProcessEnvironment(env);
-        asked.start(repo + "/bin/install-system", {"--binary", "/usr/bin/true"});
-        asked.write("n\n");
-        asked.closeWriteChannel();
-        QVERIFY(asked.waitForFinished(20000));
-        QCOMPARE(asked.exitCode(), 130);
-        QVERIFY(!QFileInfo::exists(dir.filePath("declined")));
-
-        QVERIFY(install("{}"));
-        QCOMPARE(allowed(), (QStringList{home + "/Downloads", home + "/Videos/Movies"}));
-        // A library inside the downloads is already covered, and isn't bound apart.
-        QVERIFY(install(QString(R"({"downloadDir":"%1/Down loads","moviesDir":"%1/Down loads/Films"})").arg(home)));
-        QCOMPARE(allowed(), QStringList{home + "/Down loads"});
-        QVERIFY(contents(unit).contains("BindPaths=\"-" + home.toUtf8() + "/Down loads\"\n"));
-        // A drive: all of it, by its mount point, spaces and all.
-        QVERIFY(install(R"({"downloadDir":"/media/Some Drive/Torrents"})"));
-        QCOMPARE(allowed(), QStringList{"/media/Some Drive"});
-        QVERIFY(contents(unit).contains("ReadWritePaths=\"-/media/Some Drive\"\n"));
-        QVERIFY(contents(unit).contains("InaccessiblePaths=-/mnt\n"));
-        QVERIFY(!contents(unit).contains("InaccessiblePaths=-/media\n"));
-        QVERIFY(!contents(unit).contains("BindPaths=-/run/media"));
-
-        QStringList bad{"relative", home, "/", "/etc", "/media", home + "/.ssh", home + "/x/.config/y",
-                        home + "/innocent", home + "/Downloads/../.ssh", home + "/a%h", home + "/a:b",
-                        home + "/a$b", home + "/a\\\"b", home + "/a\\nExecStartPre=+/bin/true"};
-        for (const QString &folder : std::as_const(bad))
-            for (const char *key : {"downloadDir", "moviesDir", "mount"}) {
-                if (qstrcmp(key, "mount") == 0 && folder == "relative")
-                    continue;
-                QVERIFY2(!install(QString(R"({"%1":"%2"})").arg(key, folder)), qPrintable(key + (" " + folder)));
-                QVERIFY(!QFileInfo::exists(unit));
-            }
-        QVERIFY(!install("[]"));
-        QVERIFY(!install("{broken"));
     }
 
     void onlyEchosFoldersAreActedIn() {
@@ -1516,6 +1213,58 @@ private slots:
         QCOMPARE(netns.exitCode(), 1);
         QVERIFY(netns.readAllStandardOutput().isEmpty());
         QVERIFY(netns.readAllStandardError().startsWith("refusing: "));
+    }
+
+    void queuedJobWaitsIfADifferentDriveIsSwappedIn() {
+        Devices devices;
+        Rig rig;
+        rig.plug("/dev/sda1");
+        devices.read("ORIG-1111");
+        const QString hash(40, 'a');
+        rig.store().update([&](Prepare::State &s) { s.add(hash); });
+        // Running torrent on the original drive: first sight records UUID.
+        rig.daemon.torrents = {torrent('a', rig.options.downloadDir, "film.bin", 1000, 4)};
+        Keeper keeper(rig.options);
+        keeper.step();
+        QCOMPARE(rig.store().read().find(hash)->uuid, QString("ORIG-1111"));
+        QVERIFY(rig.daemon.did.contains("stop a"));
+
+        // State::add() on an existing job preserves its recorded UUID.
+        rig.store().update([&](Prepare::State &s) { s.add(hash).error = "space"; });
+        rig.store().update([&](Prepare::State &s) { s.add(hash); });
+        const Prepare::State afterAdd = rig.store().read();
+        const Prepare::Job *kept = afterAdd.find(hash);
+        QVERIFY(kept != nullptr);
+        QCOMPARE(kept->uuid, QString("ORIG-1111"));
+        QCOMPARE(kept->error, QString());
+
+        // Swap to a different drive at the same mount point: triage must wait.
+        devices.forget();
+        devices.read("SWAP-2222");
+        rig.daemon.did.clear();
+        rig.daemon.torrents[0].insert("status", 4);
+        keeper.step();
+        QVERIFY(!rig.daemon.did.contains("stop a"));
+        QVERIFY(!rig.daemon.did.contains("verify a"));
+        QVERIFY(!rig.daemon.did.contains("set_location a"));
+        QVERIFY(!rig.daemon.did.contains("start a"));
+        QCOMPARE(rig.store().read().find(hash)->uuid, QString("ORIG-1111"));
+
+        // Metadata-less magnet on the swapped drive must not be started either.
+        rig.daemon.did.clear();
+        rig.daemon.torrents[0].insert("status", 0);
+        rig.daemon.torrents[0].insert("metadata_percent_complete", 0.0);
+        keeper.step();
+        QVERIFY(!rig.daemon.did.contains("start a"));
+
+        // Original drive returns: triage proceeds again.
+        devices.forget();
+        devices.read("ORIG-1111");
+        rig.daemon.did.clear();
+        rig.daemon.torrents[0].insert("metadata_percent_complete", 1.0);
+        rig.daemon.torrents[0].insert("status", 4);
+        keeper.step();
+        QVERIFY(rig.daemon.did.contains("stop a"));
     }
 };
 

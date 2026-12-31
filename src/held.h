@@ -20,13 +20,4 @@ QString listFile(const QString &engineDir);
 // Only while no daemon runs. False if a torrent couldn't be paused.
 bool hold(const RpcOptions &options);
 
-// The mount point of the drive Eject lets go of, the one its button names: the
-// download drive, or the film library's where the downloads are on none. Empty
-// if it isn't there. One eject is one drive.
-QString driveToEject(const RpcOptions &options);
-
-// Asks the helper (keeper.h) to eject them. Returns the number the answer will
-// carry in the state (prepare.h), or 0 if there is no drive to eject.
-qint64 askEject(const RpcOptions &options);
-
 } // namespace Held

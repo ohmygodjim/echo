@@ -35,8 +35,7 @@ struct EngineStatus {
     bool altSpeed = false;
     double prepareProgress = -1; // 0 to 1 while Preparing, -1 unknown
     bool vpnBlocked = false;     // running, but with no way out: VPN off or not yet restarted
-    bool driveRemovable = false; // there, and can be ejected
-    bool ejecting = false;
+    bool driveRemovable = false; // there, and can be unplugged
 };
 
 enum class TorrentState { Downloading, Seeding, Paused, Queued, Checking, Preparing, Error };

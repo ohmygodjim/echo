@@ -22,8 +22,8 @@ Transmission's engine is built in, bound to your chosen tunnel, and held behind 
 - **Layered VPN and firewall lock.** The engine is bound to your chosen tunnel and held behind an nftables firewall lock. IPv6 is blocked, and non-public/split tunnels and Tailscale without an exit node are refused.
 - **First-run setup.** Choose your VPN tunnel and download folder from the window with no hand-edited config files.
 - **Themes, tray and bar widgets.** Ships with built-in dark and light themes following your desktop setting, a system tray icon (`echo-torrent tray`), and a standalone Quickshell bar widget; on Omarchy it also follows the active theme live and ships an Omarchy bar widget (`echotorrent.bar`).
-- **Optional film organisation.** Auto-rename finished films as `Title (year) (2160p) (DV)` and move them into a library while keeping them seeding, with Undo on every rename. Off by default for new installs.
-- **Removable and exFAT drives.** Safe eject and non-blocking exFAT pre-fill appear only when you use a removable or exFAT drive.
+- **Optional film organisation.** Auto-rename finished films as `Title (year) (2160p) (DV)` and move them into a library (stopping seeding and leaving the torrent paused), with Undo on every rename. Off by default for new installs.
+- **Removable and exFAT drives.** Unmount from your file manager or system menu: Echo pauses what is on the drive and resumes when it returns. Non-blocking exFAT pre-fill appears only when you use a removable or exFAT drive.
 - **Signed updates on request.** Checks for newer Echo and engine releases and verifies signatures before installing.
 
 <p align="center">
@@ -129,12 +129,14 @@ Needs `base-devel cmake ninja pkgconf git openssh gnupg python`.
 git clone https://github.com/ohmygodjim/echo.git
 cd echo
 bin/build
-cmake --install build --prefix ~/.local
+sudo cmake --install build --prefix /usr
 systemctl --user daemon-reload
 ```
 
-Then open Echo and finish the setup card, as above. The widgets are in
-`~/.local/share/echo-torrent/widget`.
+`/usr` is required because Echo's systemd system units, polkit actions, and
+lock helper (`/usr/lib/echo-torrent/echo-lock`) must live under `/usr`. Then
+open Echo and finish the setup card, as above. The widgets are in
+`/usr/share/echo-torrent/widget`.
 
 To preview Echo with invented demo data and nothing installed:
 
@@ -152,10 +154,15 @@ paru -Syu echo-torrent
 ```
 
 A running engine keeps the old version until restarted. Open Echo again and, if
-it says **Finish update**, click it: it restarts the engine, and asks for your
-password only if the root-owned files changed. Copy your bar widget again.
+it says **Finish update**, click it to restart the engine. If root-owned system
+files changed, reinstall Echo with your package manager. Copy your bar widget again.
 Security fixes for the engine arrive with the package; after a system upgrade
 that says the engine needs rebuilding, run `paru -S --rebuild echo-torrent`.
+
+**Upgrading from 0.1.3:** Open Echo and click **Update lock**. It migrates the
+system lock and removes the legacy `inet echo_torrent` table while keeping your
+torrents, folders, and settings. If an old `0.1.3` copy remains under
+`~/.local`, the Arch package warns you so you can remove it.
 
 **From source:** take updates from Echo's Updates button, or with
 `echo-torrent update --install echo`; only releases signed with Echo's key are
@@ -177,7 +184,7 @@ This stops the engine and removes its services, rules and firewall table.
 **From source**, in your checkout:
 
 ```sh
-bin/uninstall                      # add --prefix FOLDER if it wasn't ~/.local
+sudo bin/uninstall                 # add --prefix FOLDER if you installed elsewhere
 ```
 
 Either way your downloads, settings and torrent list stay. To remove settings
@@ -191,7 +198,7 @@ rm -rf ~/.config/echo-torrent ~/.local/state/echo-torrent ~/.cache/echo-torrent
 
 The engine runs as a system service bound to the single tunnel interface you approved, behind a firewall lock. If the VPN drops, the engine stays open so you can manage the list, but no torrent packet leaves. It cannot reach your own machine or local network, and it sees only the folders you gave it.
 
-- **IPv6 is always blocked in 1.0.**
+- **IPv6 is always blocked.**
 - **Update checks and update downloads use your normal connection**, not the VPN tunnel.
 - **Root password** is asked during setup, for each newly approved VPN tunnel, and when widening folder access. It is never asked for reconnects or when switching between already-approved VPNs.
 
@@ -199,7 +206,7 @@ The engine runs as a system service bound to the single tunnel interface you app
 
 ## Requirements
 
-- Linux desktop with NetworkManager, systemd 257 or newer, nftables, polkit and udisks
+- Linux desktop with NetworkManager, systemd 257 or newer, nftables and polkit
 - Linux 6.12 or newer (Landlock)
 - Qt 6.10 or newer: `qt6-base`, `qt6-declarative`, `qt6-svg`
 - `curl`, `openssl`, `libevent` 2.1.13 or newer
@@ -209,7 +216,7 @@ The engine runs as a system service bound to the single tunnel interface you app
 
 ## Limits
 
-- Echo 1.0 targets Linux desktops with systemd 257+, nftables, and Landlock (Linux 6.12+).
+- Echo targets Linux desktops with systemd 257+, nftables, and Landlock (Linux 6.12+).
 - The programs and files are named `echo-torrent`; the bar widget is `echotorrent.bar`.
 - The interface is in English.
 - Not affiliated with Transmission, NordVPN, or Omarchy.

@@ -46,7 +46,6 @@ private slots:
         QCOMPARE(parse({"resume", "abc"}).kind, Command::Resume);
         QCOMPARE(parse({"pause-all"}).kind, Command::PauseAll);
         QCOMPARE(parse({"resume-all"}).kind, Command::ResumeAll);
-        QCOMPARE(parse({"eject"}).kind, Command::Eject);
         QCOMPARE(parse({"engine-check"}).kind, Command::EngineCheck);
         QCOMPARE(parse({"--help"}).kind, Command::Help);
         QCOMPARE(parse({"--version"}).kind, Command::Version);
@@ -147,7 +146,7 @@ private slots:
     }
 
     void helpAndVersionNeedNoBackend() {
-        QCOMPARE(echoTorrent("no-such-scenario", {"--version"}).out, QByteArray("echo-torrent 1.0.0\n"));
+        QCOMPARE(echoTorrent("no-such-scenario", {"--version"}).out, QByteArray("echo-torrent 1.1.0\n"));
         QVERIFY(echoTorrent("no-such-scenario", {"--help"}).out.contains("echo-torrent status"));
     }
 

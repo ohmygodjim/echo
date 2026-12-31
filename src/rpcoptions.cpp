@@ -84,9 +84,11 @@ RootSide::TunnelRecord RpcOptions::readRecord() const {
     return RootSide::readTunnelRecord(RootSide::readRecordFile(tunnelRecord, recordOwner));
 }
 
-// 1.0's names for this user, unless a 0.1 install is here.
+// 1.0's names for this user, unless a 0.1 install is here: then only the helper,
+// which setup takes over from it with.
 void RpcOptions::useRootSide(const QString &user, uid_t uid) {
     tunnelRecord = QString("%1/%2/tunnel.json").arg(AppNames::kTunnelRecordDir, user);
+    lockCommand = {"pkexec", AppNames::kLockHelper};
     if (legacy)
         return;
     const QString own = QString("%1/%2/").arg(AppNames::kSystemConfigDir, user);
@@ -96,7 +98,6 @@ void RpcOptions::useRootSide(const QString &user, uid_t uid) {
     unit = QString("echo-torrent-engine@%1.service").arg(user);
     useUnit = QString("echo-torrent-use@%1:").arg(user);
     socketPath = QString("/run/echo-torrent-engine/%1/rpc.sock").arg(user);
-    lockCommand = {"pkexec", AppNames::kLockHelper};
     startCommand = {"systemctl", "--no-ask-password", "start", unit};
     restartCommand = {"systemctl", "--no-ask-password", "restart", unit};
     // Two users' engines on one tunnel address need a port each.
@@ -180,7 +181,9 @@ QString RpcOptions::backupBrokenConfig(const QString &configDir) {
         const QString target = configDir + '/' + name;
         if (QFile::exists(target))
             continue;
-        if (QFile::rename(source, target))
+        // A copy, never a move: the file stays for every later look at it, and
+        // there is no moment without one.
+        if (QFile::copy(source, target))
             return name;
         return {};
     }
@@ -223,8 +226,8 @@ void RpcOptions::readConfig() {
     moviesMount = Probe::requiredMount(moviesDir);
     if (moviesMount.isEmpty() && moviesDir.startsWith(downloadMount + "/"))
         moviesMount = downloadMount;
+    setupUnfinished = !configBroken && config.value("setupUnfinished").toBool();
     if (configBroken) {
-        configBackupName = backupBrokenConfig(configDir);
         filmsEnabled = false;
         filmsOff = true;
         return;
@@ -296,6 +299,7 @@ RpcOptions RpcOptions::fromEnvironment(bool commandLine) {
         o.useRootSide(QString::fromLocal8Bit(user->pw_name), user->pw_uid);
     o.watchUnit = AppNames::kWatchUnit;
     o.useLock(o.readRecord());
+    o.reload = [commandLine] { return fromEnvironment(commandLine); };
 
     if (commandLine) {
         o.silentAfterMs

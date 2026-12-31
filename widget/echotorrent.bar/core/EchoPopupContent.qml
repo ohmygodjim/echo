@@ -166,17 +166,6 @@ Item {
             font.pixelSize: root.captionSize
         }
 
-        Text {
-            width: parent.width
-            visible: root.core && root.core.showDriveUi && root.core.actionNotice !== "" && !root.core.driveMounted
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
-            text: root.core ? root.core.actionNotice : ""
-            color: root.textColor
-            font.family: root.fontFamily
-            font.pixelSize: root.captionSize
-        }
-
         // Torrent list or empty state
         Item {
             width: parent.width
@@ -426,43 +415,6 @@ Item {
                         if (root.core.anyActiveTransfer) root.core.pauseAll()
                         else root.core.resumeAll()
                     }
-                }
-            }
-
-            Rectangle {
-                id: ejectBtn
-                Layout.fillWidth: true
-                visible: root.core && root.core.showEject
-                enabled: root.core && !root.core.ejecting && !root.core.actionBusy
-                opacity: enabled ? 1.0 : 0.5
-                implicitHeight: ejectLabel.implicitHeight + 16
-                radius: root.chipRadius
-                color: ejectMouse.containsMouse && enabled ? root.hoverBgColor : root.surfaceFaintColor
-                border.width: 1
-                border.color: root.borderColor
-
-                Text {
-                    id: ejectLabel
-                    anchors.centerIn: parent
-                    textFormat: Text.PlainText
-                    text: root.core
-                        ? (root.core.ejecting ? root.core.tr("action.ejecting") : root.core.fmt("action.eject", root.core.driveLabel))
-                        : ""
-                    color: root.textColor
-                    font.family: root.fontFamily
-                    font.pixelSize: root.captionSize
-                    font.bold: true
-                }
-
-                MouseArea {
-                    id: ejectMouse
-                    Accessible.role: Accessible.Button
-                    Accessible.name: "Eject drive"
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    enabled: ejectBtn.enabled
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: if (root.core) root.core.eject()
                 }
             }
 

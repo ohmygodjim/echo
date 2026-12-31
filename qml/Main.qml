@@ -75,12 +75,6 @@ ApplicationWindow {
     property bool inspectorOpen: false
     property string toastMessage: ""
     property bool toastOk: true
-    // "Safe to unplug" is only true while the drive isn't mounted.
-    property bool toastUnplug: false
-    // An eject can take a while, and its button is off meanwhile.
-    readonly property string pillText: toastMessage.length > 0 ? toastMessage
-        : Engine.ejecting ? qsTr("Echo is ejecting %1").arg(Engine.driveName) : ""
-    readonly property bool pillOk: toastMessage.length === 0 || toastOk
 
     // Torrents.get() is a getter: the revision makes the binding ask again.
     property int revision: 0
@@ -100,7 +94,13 @@ ApplicationWindow {
     property string returnedDrive: ""
     // P0-ready bridge: swap `null` to `Setup` when the Setup singleton lands.
     property var setupModel: Setup
+    // An older VPN lock: setup is offered, and its card shows only when asked for.
+    readonly property bool lockUpdate: Boolean(win.setupModel && win.setupModel["lockUpdate"] === true)
+    readonly property string lockUpdateText: qsTr("Echo's VPN lock needs updating, and your torrents and settings are kept.")
+    property bool lockUpdateOpen: false
+    onLockUpdateChanged: if (!lockUpdate) lockUpdateOpen = false
     readonly property bool needsSetup: Boolean(win.setupModel && win.setupModel["needsSetup"] === true)
+                                       || (win.lockUpdate && win.lockUpdateOpen)
     readonly property bool filmsEnabled: (win.setupModel && win.setupModel["filmsEnabled"] !== undefined)
                                          ? Boolean(win.setupModel["filmsEnabled"]) : true
     readonly property bool vpnProtected: vpnBanner.lockState === "on" && !Vpn.exposed
@@ -122,6 +122,17 @@ ApplicationWindow {
             }
         }
         win.diskFullHash = ""
+    }
+
+    // Only what the full drive stopped: the rest was paused for another reason.
+    function resumeDiskFull() {
+        const hashes = []
+        for (let i = 0; i < Torrents.count; ++i) {
+            const row = Torrents.at(i)
+            if (row && row.errorText === win.diskFullMessage)
+                hashes.push(row.hash)
+        }
+        hashes.forEach(hash => Torrents.resume(hash))
     }
 
     function updateDiskFullRange(topRow, bottomRow) {
@@ -204,10 +215,9 @@ ApplicationWindow {
         win.inspectorOpen = opening
     }
 
-    function showToast(ok, message, unplug) {
-        if (!message || String(message).length === 0 || (unplug === true && Engine.driveMounted))
+    function showToast(ok, message) {
+        if (!message || String(message).length === 0)
             return
-        win.toastUnplug = unplug === true
         win.toastOk = ok
         win.toastMessage = String(message)
         toastTimer.restart()
@@ -286,13 +296,7 @@ ApplicationWindow {
             // The strip at the top already says what a film was renamed to.
             if (action === "rename" && ok)
                 return
-            win.showToast(ok, message, action === "eject" && ok)
-        }
-        function onChanged() {
-            if (win.toastUnplug && Engine.driveMounted) {
-                win.toastUnplug = false
-                win.toastMessage = ""
-            }
+            win.showToast(ok, message)
         }
         function onDriveReturned(driveName: string) {
             win.returnedDrive = driveName
@@ -444,6 +448,7 @@ ApplicationWindow {
         objectName: "updatesPopover"
         parent: win.contentItem
         updates: updatesBridge
+        lockUpdate: win.lockUpdate
         rightToLeft: win.rightToLeft
         appFontFamily: win.appFontFamily
         surfaceColor: win.surfaceColor
@@ -730,15 +735,6 @@ ApplicationWindow {
                             tip: qsTr("Resume All")
                             onClicked: Engine.resumeAll()
                         }
-
-                        EchoIconButton {
-                            objectName: "releaseDrive"
-                            visible: Engine.driveRemovable
-                            enabled: !Engine.ejecting
-                            iconName: "eject"
-                            tip: qsTr("Eject %1").arg(Engine.driveName)
-                            onClicked: Engine.eject()
-                        }
                     }
 
                     Rectangle {
@@ -874,6 +870,9 @@ ApplicationWindow {
                     // Sharp-rChip VPN Badge
                     Button {
                         id: vpnPill
+                        objectName: "vpnPill"
+                        // An older lock has no VPN to name here, and none to set up.
+                        visible: !win.lockUpdate || Vpn.exposed || vpnBanner.lockState !== "none"
                         Accessible.name: Vpn.statusText
                         // In a narrow tile a healthy tunnel is just its dot.
                         readonly property bool dotOnly: win.compact && Vpn.connected
@@ -1021,6 +1020,7 @@ ApplicationWindow {
             UpdateStrip {
                 objectName: "updateStrip"
                 updates: updatesBridge
+                lockUpdate: win.lockUpdate
                 maxWidth: win.contentMaxWidth
                 gutter: win.gutter
                 appFontFamily: win.appFontFamily
@@ -1109,12 +1109,55 @@ ApplicationWindow {
                 id: vpnBanner
                 z: 2
                 visible: !win.needsSetup && Engine.state !== Engine.Stopped && vpnBanner.mode !== "none"
+                         && !(win.lockUpdate && vpnBanner.mode === "unconfigured")
                 vpn: Vpn
                 engineVpnBlocked: Engine.vpnBlocked
                 maxWidth: win.contentMaxWidth
                 gutter: win.gutter
                 appFontFamily: win.appFontFamily
                 onRestartEngineRequested: Engine.startEngine()
+            }
+
+            Rectangle {
+                z: 2
+                objectName: "lockUpdateBanner"
+                visible: win.lockUpdate && !win.lockUpdateOpen
+                Layout.fillWidth: true
+                implicitHeight: lockUpdateRow.implicitHeight + 14
+                color: Qt.alpha(win.warningWash, 0.16)
+
+                RowLayout {
+                    id: lockUpdateRow
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.max(0, Math.min(parent.width, win.contentMaxWidth) - 2 * win.gutter)
+                    spacing: 12
+
+                    Label {
+                        Layout.fillWidth: true
+                        verticalAlignment: Text.AlignVCenter
+                        text: win.lockUpdateText
+                        textFormat: Text.PlainText
+                        color: win.warningOnWashColor
+                        font.pixelSize: Math.max(10, Theme.textSize - 1)
+                        wrapMode: Text.Wrap
+                    }
+
+                    EchoButton {
+                        objectName: "lockUpdateOpen"
+                        text: qsTr("Update lock")
+                        onClicked: win.lockUpdateOpen = true
+                    }
+                }
+
+                Rectangle {
+                    height: 1
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    color: Qt.alpha(win.warningWash, 0.45)
+                }
             }
 
             Rectangle {
@@ -1225,7 +1268,7 @@ ApplicationWindow {
                     EchoButton {
                         objectName: "diskFullResume"
                         text: qsTr("Resume")
-                        onClicked: Engine.resumeAll()
+                        onClicked: win.resumeDiskFull()
                     }
 
                     EchoButton {
@@ -1466,6 +1509,8 @@ ApplicationWindow {
                                 anchors.centerIn: parent
                                 width: Math.min(540, firstRunScroll.width - 40)
                                 setup: win.setupModel
+                                updateText: win.lockUpdateText
+                                onLater: win.lockUpdateOpen = false
                                 vpn: Vpn
                                 appFontFamily: win.appFontFamily
                             }
@@ -1920,7 +1965,7 @@ ApplicationWindow {
         // Floating Toast Banner
         Rectangle {
             id: toastPill
-            visible: win.pillText.length > 0
+            visible: win.toastMessage.length > 0
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
             anchors.bottomMargin: 42
@@ -1928,8 +1973,8 @@ ApplicationWindow {
             width: Math.min(parent.width - 40, toastLabel.implicitWidth + 28)
             implicitHeight: toastLabel.implicitHeight + 14
             radius: win.rRow
-            color: win.pillOk ? win.surfaceColor : Qt.alpha(win.errorColor, 0.94)
-            border.color: win.pillOk ? win.borderColor : win.errorColor
+            color: win.toastOk ? win.surfaceColor : Qt.alpha(win.errorColor, 0.94)
+            border.color: win.toastOk ? win.borderColor : win.errorColor
             border.width: 1
 
             Label {
@@ -1937,9 +1982,9 @@ ApplicationWindow {
                 objectName: "toast"
                 anchors.centerIn: parent
                 width: Math.min(parent.width - 24, implicitWidth)
-                text: win.pillText
+                text: win.toastMessage
                 textFormat: Text.PlainText
-                color: win.pillOk ? Theme.foreground : win.errorTextColor
+                color: win.toastOk ? Theme.foreground : win.errorTextColor
                 font.pixelSize: Math.max(10, Theme.textSize - 1)
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignHCenter

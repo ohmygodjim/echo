@@ -100,6 +100,13 @@ private:
         QCOMPARE(leecher.got, t.content.left(leecher.got.size()));
     }
 
+    // A move leaves a torrent paused; resumed, it seeds from where it went.
+    void resumeAndVerifySeeding(const MadeTorrent &t) {
+        m_session->torrents.resume(t.hash());
+        QVERIFY(action("resume"));
+        verifySeeding(t);
+    }
+
     // A film of feature length, small enough to pass in a moment.
     MadeTorrent feature(const QString &torrent, const QString &file) {
         const QString made = path("feature.mp4");
@@ -337,7 +344,7 @@ private slots:
         m_session->details.setHash({});
     }
 
-    void filesAFolderFilmAndKeepsSeeding() {
+    void filesAFolderFilmAndLeavesItPaused() {
         download(m_film);
         // Someone's own file beside the torrent's.
         QVERIFY(write(downloads(m_film.name + "/mine.srt"), "subtitles"));
@@ -380,11 +387,12 @@ private slots:
         QVERIFY2(message.contains("stayed"), qPrintable(message));
         QTRY_COMPARE(row(m_film, "name").toString(), wanted);
         QTRY_COMPARE(row(m_film, "folder").toString(), m_options.moviesDir);
-        verifySeeding(m_film);
+        QTRY_COMPARE(state(m_film), QString("paused"));
         // Written out at once: a crash mustn't send it back to the downloads.
         const QString resume = m_options.engineDir + "/resume/" + m_film.hash() + ".resume";
         const QByteArray folder = m_options.moviesDir.toUtf8();
         QVERIFY(contents(resume).contains("11:destination" + QByteArray::number(folder.size()) + ":" + folder));
+        resumeAndVerifySeeding(m_film);
 
         m_session->movies.move(m_film.hash(), wanted);
         QVERIFY(!action("move", &message));
@@ -401,7 +409,8 @@ private slots:
         QCOMPARE(QDir(m_options.moviesDir).entryList({"case*"}, QDir::Dirs), QStringList{"case film (2005)"});
         QCOMPARE(contents(films("case film (2005)/a.mp4")) + contents(films("case film (2005)/b.nfo")), t.content);
         QVERIFY(!QFileInfo::exists(downloads(t.name)));
-        verifySeeding(t);
+        QTRY_COMPARE(state(t), QString("paused"));
+        resumeAndVerifySeeding(t);
     }
 
     void filesALooseFileInAFolderOfItsOwn() {
@@ -425,7 +434,8 @@ private slots:
         QCOMPARE(contents(films("Lone Film (2001)/" + m_single.name)), m_single.content);
         QVERIFY(!QFileInfo::exists(downloads(m_single.name)));
         QTRY_COMPARE(row(m_single, "folder").toString(), films("Lone Film (2001)"));
-        verifySeeding(m_single);
+        QTRY_COMPARE(state(m_single), QString("paused"));
+        resumeAndVerifySeeding(m_single);
     }
 
     // Two torrents over the same files: trashing one would break the other.

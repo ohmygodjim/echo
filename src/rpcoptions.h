@@ -23,7 +23,7 @@ struct RpcOptions {
     // echo-torrent.json is there but can't be trusted: nothing is added, since the
     // defaults might put it on the wrong disk.
     bool configBroken = false;
-    // Basename of the non-overwriting .broken backup written for a damaged config.
+    // Basename of a damaged config's .broken copy. Loading makes none.
     QString configBackupName;
     // The updater trying a new build: what the unit's check would set right
     // before the engine starts is no reason to refuse the build.
@@ -36,12 +36,6 @@ struct RpcOptions {
     QStringList restartCommand; // and this one anew, when the tunnel was remade
 
     // The helper (keeper.h). No command: none is started.
-    // Unmounts a drive as you, never by force; the device is appended.
-    QStringList unmountCommand{"udisksctl", "unmount", "--no-user-interaction", "--block-device"};
-    // Ejecting: how long the engine is given to close its files before it is
-    // restarted, and another program to let go before it is named.
-    int ejectEngineMs = 6000;
-    int ejectOthersMs = 3000;
     QStringList keeperCommand;
     QStringList keeperFallback; // tried if that one fails: the unit isn't installed
     QString progressFile;       // how far it is
@@ -67,6 +61,7 @@ struct RpcOptions {
     QString tunnelRecord;
     bool filmsEnabled = false; // when the settings say so, or a 0.1 install's
     bool filmsOff = false;     // switched off: nothing is renamed or moved
+    bool setupUnfinished = false; // the lock step was begun and hasn't succeeded
     // Who must own the record and its folder: root, but for tests.
     uid_t recordOwner = 0;
     // The unit that keeps the lock up to date (the root side's).
@@ -77,8 +72,11 @@ struct RpcOptions {
     QStringList lockCommand; // the helper, through pkexec
     QString useUnit;         // + an approved VPN's id + ".service" switches to it
     QStringList useCommand{"systemctl", "--no-ask-password", "start"}; // takes that name
-    // A 0.1 install's engine is here: its lock and names stay, and no setup.
+    // A 0.1 install's engine is here: its lock and names stay until setup, which
+    // is offered, has replaced them.
     bool legacy = false;
+    // These options anew, once setup has replaced that install. Null: as they are.
+    std::function<RpcOptions()> reload;
     // The engine's unit binds in only the folders of allowedFile, so each is a
     // mount of its own there, and a drive that comes or goes is seen by the
     // engine from its next start.
@@ -146,7 +144,8 @@ struct RpcOptions {
     // Where block devices are told apart, to know which share a disk.
     QString sysDevices = "/sys/dev/block";
 
-    // Moves a damaged echo-torrent.json to a non-overwriting .broken backup and returns its basename.
+    // Copies echo-torrent.json to a .broken file not there yet and returns its
+    // basename, empty if it couldn't. For just before a damaged one is written over.
     static QString backupBrokenConfig(const QString &configDir);
     // The app's options: the XDG directories and echo-torrent.json. ECHO_APP_CONFIG_DIR
     // moves Echo's directory, and then systemd is left alone.

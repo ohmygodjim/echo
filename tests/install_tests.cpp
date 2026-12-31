@@ -32,12 +32,57 @@ QString script(const char *name) {
     return QString(ECHO_APP_SOURCE_DIR) + "/bin/" + name;
 }
 
+// One hook of the package's .install, with systemctl a function of the shell:
+// the system's is never reached. What it was asked for goes to the log.
+QString hook(const char *name, bool engineRuns, QString *asked) {
+    QTemporaryDir dir;
+    const QString log = dir.filePath("systemctl");
+    const Update::Ran ran = Update::runProcess(
+        {"bash", "-c",
+         "systemctl() { echo \"$*\" >>\"$LOG\"; [[ $1 != list-units || -z $ENGINE ]] || echo running; }\n"
+         "source \"$1\"; \"$2\"",
+         "hook", QString(ECHO_APP_SOURCE_DIR) + "/packaging/arch/echo-torrent.install", name},
+        {"LOG=" + log, QString("ENGINE=") + (engineRuns ? "1" : "")}, 30000);
+    QFile file(log);
+    *asked = file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
+    return ran.code == 0 ? QString::fromUtf8(ran.out) : QString();
+}
+
 } // namespace
 
 class InstallTests : public QObject {
     Q_OBJECT
 
 private slots:
+    // The old engine runs the old copy until the lock is updated, so the note
+    // has the lock updated first, from the program no old copy comes before.
+    void theNoteRemovesAnOldCopyOnlyAfterTheLockIsUpdated() {
+        for (const char *name : {"post_install", "post_upgrade"}) {
+            QString asked;
+            const QString said = hook(name, false, &asked);
+            const qsizetype open = said.indexOf("/usr/bin/echo-torrent"), update = said.indexOf("\"Update lock\""),
+                            remove = said.indexOf("rm -f ~/.local/bin/echo-torrent");
+            QVERIFY2(open >= 0 && update > open && remove > update, qPrintable(said));
+        }
+    }
+
+    // The watcher has no way to change over by itself.
+    void anUpgradeLeavesAWatcherWithAnEngineAndSaysHowToChangeIt() {
+        QString asked;
+        const QString said = hook("post_upgrade", true, &asked);
+        QVERIFY2(asked.contains("daemon-reload"), qPrintable(asked));
+        QVERIFY2(!asked.contains("restart"), qPrintable(asked));
+        QVERIFY2(said.contains("sudo systemctl restart echo-torrent-watch.service"), qPrintable(said));
+        QVERIFY2(!said.contains("downloads stop"), qPrintable(said));
+    }
+
+    void anUpgradeWithNoEngineRestartsTheWatcher() {
+        QString asked;
+        const QString said = hook("post_upgrade", false, &asked);
+        QVERIFY2(asked.contains("try-restart echo-torrent-watch.service"), qPrintable(asked));
+        QVERIFY2(!said.contains("sudo systemctl"), qPrintable(said));
+    }
+
     // What install-system writes, and what later parts of the root side will
     // name the same way, all goes. What isn't Echo's stays.
     void removingTheSystemPartsLeavesNothingOfEchos() {
@@ -45,13 +90,13 @@ private slots:
         const QString root = dir.filePath("root");
         const QStringList environment{"DESTDIR=" + root, "HOME=" + dir.filePath("home")};
         QVERIFY(QDir().mkpath(dir.filePath("home")));
-        const Update::Ran in = Update::runProcess({script("install-system"), "--yes", "--binary", "/usr/bin/true"},
-                                                  environment, 30000);
-        QVERIFY2(in.code == 0, in.err.constData());
         for (const char *path : {"/etc/systemd/system/echo-torrent-engine-lock.service",
+                                 "/etc/systemd/system/echo-torrent-engine.service",
                                  "/etc/systemd/system/echo-torrent-watch.service",
                                  "/etc/systemd/system/multi-user.target.wants/echo-torrent-engine@somebody.service",
                                  "/run/systemd/system/echo-torrent-engine@somebody.service.d/50-tunnel.conf",
+                                 "/etc/NetworkManager/dispatcher.d/90-echo-torrent-engine",
+                                 "/etc/polkit-1/rules.d/49-echo-torrent-engine.rules",
                                  "/etc/echo-torrent/somebody/vpn.json", "/run/echo-torrent/somebody/tunnel.json",
                                  "/usr/lib/echo-torrent/engine-lock"})
             QVERIFY(write(root + path));
@@ -82,7 +127,6 @@ private slots:
         }
         for (const char *file : {"/usr/bin/echo-torrent", "/usr/lib/echo-torrent/echo-torrent-engine",
                                  "/usr/lib/echo-torrent/remove-system",
-                                 "/usr/lib/echo-torrent/system/bin/install-system",
                                  "/usr/lib/systemd/user/echo-torrent-prepare.service",
                                  "/usr/share/applications/echo-torrent.desktop",
                                  "/usr/share/licenses/echo-torrent/LICENSE",
@@ -130,7 +174,7 @@ private slots:
             QVERIFY(write(root + path));
         QVERIFY(write(root + home + "/.config/omarchy/plugins/echotorrent.bar/manifest.json"));
         QVERIFY(write(root + "/etc/echo-torrent/folders.json"));
-        QStringList command{script("uninstall"), "--yes"};
+        QStringList command{script("uninstall"), "--prefix", prefix, "--yes"};
         if (settings)
             command << "--settings";
         const Update::Ran ran = Update::runProcess(
@@ -142,6 +186,20 @@ private slots:
             expected += own;
         expected.sort();
         QCOMPARE(filesUnder(root), expected);
+    }
+
+    void uninstallingAPackageLayoutLeavesNothing() {
+        QTemporaryDir dir;
+        const QString root = dir.path();
+        const Update::Ran installed = Update::runProcess(
+            {"cmake", "--install", ECHO_APP_BUILD_DIR, "--prefix", "/usr"}, {"DESTDIR=" + root}, 120000);
+        QVERIFY2(installed.code == 0, installed.err.constData());
+        QVERIFY(!filesUnder(root).isEmpty());
+        const Update::Ran removed = Update::runProcess(
+            {script("uninstall"), "--yes"},
+            {"DESTDIR=" + root, "HOME=" + dir.filePath("home"), "ECHO_UNINSTALL_NO_SYSTEMD=1"}, 30000);
+        QVERIFY2(removed.code == 0, removed.err.constData());
+        QCOMPARE(filesUnder(root), QStringList{});
     }
 };
 

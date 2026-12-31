@@ -6,5 +6,7 @@ Description=Switch Echo's VPN (%i)
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/echo-torrent/echo-lock use %i
-TimeoutStartSec=300
+# A switch at its slowest: 180 seconds for the lock, 60 to ask the engine to
+# stop and 60 to kill it, 90 to start it.
+TimeoutStartSec=420
 SyslogIdentifier=echo-torrent-use

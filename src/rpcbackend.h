@@ -46,12 +46,12 @@ public:
     void startEngine() override;
     void stopEngine() override;
     bool holdsEarlyAdds() const override { return m_started; }
+    bool lockUpdate() const override;
     void addMagnet(const QString &magnet) override;
     void addFile(const QUrl &file) override;
     void pause(const QString &hash) override;
     void resume(const QString &hash) override;
     void pauseAll() override;
-    void eject() override;
     void resumeAll() override;
     std::function<bool(const QString &folder)> folderCheck(const QString &hash) const override;
     void verify(const QString &hash) override;
@@ -139,6 +139,7 @@ private:
     void arriving(const Pending &torrent);
     // Lets other processes send again once nothing of ours is under way.
     void sent();
+    friend class DetectTests;
     // One look at the engine's sockets, and at the settings it would start
     // from.
     struct Sight {
@@ -191,10 +192,6 @@ private:
     void checkDrive(std::function<void()> then);
     void driveAnswered(const DriveState &state);
     void releaseDriveWaiters();
-    // Waits for the helper's answer to one eject, and says it.
-    void watchEject(qint64 id, const QElapsedTimer &since);
-    // Why nothing may start on a drive just now, or nothing.
-    QString ejectingProblem() const;
     void driveLost();
     void stopOnMissingDrive();
     void sendPending();
@@ -233,6 +230,7 @@ private:
     QString foldersProblem(const Folders &folders) const;
     // Inside what the engine is already let into: no password needed.
     bool within(const Folders &folders) const;
+    bool writeConfig(const Folders &folders, bool unfinished);
     bool saveFolders(const Folders &folders);
     void choose(const Folders &folders);
     void browse(bool films);

@@ -25,6 +25,7 @@ struct Job {
     bool verify = false;  // check what is on disk first
     QString error;        // why it stopped: "space", "unsafe" or "write"
     qint64 addedAt = 0;   // seconds; a job for a torrent never added is dropped
+    QString uuid;         // drive UUID recorded on first known sight
 };
 
 // A drive that went away, and what was running on it then.
@@ -33,24 +34,11 @@ struct Lost {
     QStringList resume;
 };
 
-// The one eject asked for last (held.h), and what became of it.
-struct Eject {
-    qint64 id = 0;
-    QString phase; // "asked", "working", "done", "others", "busy", "stuck", "failed", "none"
-    QString drive; // its name
-    QString detail; // who holds it, or why udisks wouldn't
-    qint64 at = 0;  // seconds, when the phase was set
-};
-
 struct State {
     QList<Job> jobs;             // in the order they are filled
     QHash<QString, QString> made; // .part files the helper has appended to, and for which torrent
     QHash<QString, Lost> drives; // by mount point
     QHash<QString, QString> known; // the filesystem last seen at each mount point
-    Eject eject;
-
-    // One is under way. A helper that died in the middle doesn't say so for ever.
-    bool ejecting() const;
 
     Job *find(const QString &hash);
     const Job *find(const QString &hash) const;

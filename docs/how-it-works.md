@@ -2,19 +2,22 @@
 
 ## What gets installed as root
 
-`bin/install-system` adds the engine as a **system** unit, because only there
-can it be held to the VPN (see below), and enables your own helper unit from
-login. The engine is enabled at boot only with `--enable`; `--dry-run` only
-prints. `bin/uninstall-system` takes it all out again. It installs:
+Echo's engine runs as a **system** unit (`echo-torrent-engine@.service`),
+because only there can it be held to the VPN (see below), alongside
+`echo-lock` and `echo-torrent-watch.service`. The setup card in Echo (via
+polkit) configures your VPN and allowed folders, or migrates a `0.1.3` install
+with **Update lock** (removing the legacy `inet echo_torrent` table while
+keeping torrents, folders, and settings). `bin/remove-system` takes it
+all out again. It installs:
 
 | File | What it is |
 |---|---|
-| `/etc/systemd/system/echo-torrent-engine@.service` | the engine, as your user, restricted to the chosen VPN tunnel (`RestrictNetworkInterfaces=`), and shut into its own folders (see below) |
+| `/usr/lib/systemd/system/echo-torrent-engine@.service` | the engine, as your user, restricted to the chosen VPN tunnel (`RestrictNetworkInterfaces=`), and shut into its own folders (see below) |
 | `/usr/lib/echo-torrent/echo-lock` | the privileged lock helper: validates VPN identity (WireGuard/OpenVPN/NetworkManager), loads the dual-hook nftables table before the engine starts, and closes what it leaves behind when it stops |
-| `/etc/systemd/system/echo-torrent-watch.service` | watches links, addresses, routes, rules, nftables and mounts; reconciles the lock and stops the engine if the tunnel drops or can't be verified |
-| `/etc/echo-torrent/folders.json` | the folders the engine was let into, for Echo to read |
-| `/etc/echo-torrent/resolv.conf` | the VPN's name servers, seen by the daemon only |
-| `/etc/polkit-1/rules.d/49-echo-torrent-engine.rules` | lets you start, stop and restart the engine unit |
+| `/usr/lib/systemd/system/echo-torrent-watch.service` | watches links, addresses, routes, rules, nftables and mounts; reconciles the lock and stops the engine if the tunnel drops or can't be verified |
+| `/etc/echo-torrent/<user>/` | per-user VPN and allowed-folder config (`folders.json`, `vpn.json`, etc.) |
+| `/run/echo-torrent/<user>/held.json` | per-user runtime snapshot of the folders held by the lock (alongside per-user lock `.lock.<uid>`) |
+| `/usr/share/polkit-1/actions/echotorrent.lock.policy` | polkit actions for managing the lock, folders, and engine unit |
 
 ### What protects what
 
@@ -28,26 +31,37 @@ prints. `bin/uninstall-system` takes it all out again. It installs:
   `RestrictNetworkInterfaces=` alone is not enough: at every `daemon-reload`
   (any package update does one) it looks the interface name up again, and it is
   gone as soon as the service stops, while the kernel may still be sending what
-  the engine had queued. So `echo-lock` loads an `nftables` table (`inet
-  echo_torrent`) with dual-hook `tag` and `judge` chains matching the engine's
-  cgroup, letting packets leave only through the exact verified tunnel (checking
-  WireGuard/OpenVPN/NM identity), and throws away queued packets at stop.
+  the engine had queued. So `echo-lock` loads a per-user `nftables` table
+  (`inet echo_torrent_<uid>`) with dual-hook `tag` and `judge` chains matching
+  the engine's cgroup, letting packets leave only through the exact verified
+  tunnel (checking WireGuard/OpenVPN/NM identity), and throws away queued
+  packets at stop.
   `echo-torrent-watch.service` continuously watches links, addresses, routes,
-  rules, `nftables` and mounts so a firewall flush or tunnel drop triggers an
-  immediate reconcile or stop. Privilege (`root` / `CAP_NET_ADMIN`) stays strictly
+  rules, `nftables` and mounts (with a child-tracked hang cutoff) so a firewall
+  flush or tunnel drop triggers an immediate reconcile or stop. The engine unit
+  uses `NoExecPaths=/` to block RPC script execution and `TimeoutStopSec=60` so
+  in-flight resume data can flush cleanly; when the lock is cut, nftables
+  isolation takes effect immediately rather than waiting for the stop timeout.
+  The traffic probe reports over `probe.sock`, verified with `SO_PEERCRED`,
+  `SO_PEERPIDFD`, and `/proc/<pid>/cgroup`.
+  (Known limit: a hostile program already running as your user could mount a
+  FUSE filesystem inside an allowed folder after the engine starts and run a
+  binary there; that could only spoof the UI's `probe.sock` status, never
+  bypass the kernel VPN/`nftables` lock.)
+  Privilege (`root` / `CAP_NET_ADMIN`) stays strictly
   in `echo-lock` and its watcher unit; the Echo app and engine never run as root.
 - **Your files.** The engine sees an empty home, `/run` and `/tmp`, and a
   read-only system, and can't reach abstract sockets. It can write its own settings folder, the staging folder,
   the download folder and the film library. It can't see your keys, settings,
   browser profiles or other processes, or reach the session bus, your systemd,
-  the system bus or services on this machine or your own networks. A folder on a
-  drive under `/media`, `/mnt` or `/run/media` means **the whole drive**, so
-  that ejecting, replugging and moving films keep working.
-- **Changing folders (no terminal needed).** `bin/install-system` writes the folders into root's
-  unit after checking them. After changing `downloadDir`, `moviesDir` or `mount`,
+  the system bus or services on this machine or your own networks. The engine
+  only gets your **chosen folders** (Downloads and, if enabled, the film
+  library) bound into its own mount namespace, so other folders on the same
+  drive and other drives stay hidden behind read-only tmpfs mounts.
+- **Changing folders (no terminal needed).** `echo-lock` writes the folders into root's
+  unit drop-in after checking them. After changing `downloadDir`, `moviesDir` or `mount`,
   restart Echo: it says the engine isn't allowed there and offers the in-app
-  "Allow folders" button (or "Finish update" after an update), which runs the
-  installer through polkit. Folders in
+  "Allow folders" button, which calls `echo-lock` through polkit. Folders in
   a hidden folder of your home, reached through a link, or elsewhere than your
   home or `/media`, `/mnt`, `/run/media`, `/srv` are refused.
 - **No freeze on exFAT.** Drives without sparse files get a big file written
@@ -55,17 +69,15 @@ prints. `bin/uninstall-system` takes it all out again. It installs:
   stops answering to do it.
 - **Unplugged drives.** What was on the drive is stopped; when the same drive is
   back, what was running is checked and resumed. The helper does this with or
-  without a window: `bin/install-system` enables it from login, and Echo starts
-  it if it isn't running. The engine starts without the drive too, with what
+  without a window: Echo enables and starts `echo-torrent-prepare.service` when
+  needed. The engine starts without the drive too, with what
   was on it paused.
-- **Ejecting.** The eject button (window, bar widget or `echo-torrent eject`)
-  pauses what is on the drive, waits until nothing has a file open there
-  (restarting the engine if it won't let go), unmounts it through udisks as you
-  and says it is safe to unplug. If another program is using the drive, it says
-  which and leaves the drive mounted. It ejects the one drive named on the
-  button; if another partition of the same disk is still mounted, it names it
-  and doesn't call the disk safe to unplug. What was running resumes when the
-  drive is back.
+- **Unplugging.** Unmount or eject the drive from the file manager or the
+  system menu. The engine's folder mounts live inside its own mount namespace,
+  so the unmount succeeds at once; the watcher sees it and restarts the engine,
+  which takes a few seconds to flush and let go of the drive. Wait those
+  seconds before pulling the cable, especially on exFAT. What was running
+  resumes when the drive is back.
 
 ## The engine
 
@@ -127,19 +139,15 @@ unit. Looking for updates and downloading them are Echo's own https and git
 traffic, not torrent traffic, and use whatever connection you have: GitHub sees
 your address, as it would from a browser.
 
-**Finishing an update.** The parts that need root (the engine's unit and what
-goes with it) are never changed by an update on its own. When a new Echo
-carries different ones, Echo says so and offers "Finish update", which runs
-`bin/install-system` in a terminal, where it lists what it writes and asks.
-Until then Echo doesn't call itself up to date. The same
-step, offered as "Allow folders", follows a change of download folder or film
-library that the engine's unit doesn't cover. An update cut off by a crash or
-a power cut is verified, or the old version put back, the next time Echo or its
-helper starts.
-
-Before anything runs as root, "Finish update" checks the downloaded system
-files against the signed release again, runs exactly the bytes it checked, and
-`bin/install-system` shows how each root-owned file would change before it asks.
+**Finishing an update.** Packaged installs (`pacman` / AUR) update `/usr` directly;
+if an engine is already running during `post_upgrade`, the watcher is left running
+so active downloads are not interrupted and switches to the new version once
+downloads stop or you restart Echo / `echo-torrent-watch.service`. Source installs
+rebuild and apply updated system files with `sudo cmake --install build --prefix /usr`.
+The "Allow folders" step follows a change of download folder or film library
+that the engine's unit doesn't cover. An update cut off by a crash or a power
+cut is verified, or the old version put back, the next time Echo or its helper
+starts.
 
 ## Removing it
 
@@ -148,7 +156,7 @@ files against the signed release again, runs exactly the bytes it checked, and
 goes by name: units and drop-ins under `/etc/systemd/system` and
 `/run/systemd/system`, polkit rules and NetworkManager scripts with
 `echo-torrent` in their names, `/etc/echo-torrent`, `/run/echo-torrent*`,
-`/var/lib/echo-torrent`, `/usr/lib/echo-torrent/engine-lock` and nftables
+`/var/lib/echo-torrent`, `/usr/lib/echo-torrent/echo-lock` and nftables
 tables named `echo_torrent*`. A new root-side file named that way needs nothing
 more.
 

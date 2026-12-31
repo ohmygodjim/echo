@@ -24,12 +24,7 @@ void Engine::update(const EngineStatus &status) {
     m_prepareProgress = status.prepareProgress;
     m_vpnBlocked = status.vpnBlocked;
     m_driveRemovable = status.driveRemovable;
-    m_ejecting = status.ejecting;
     emit changed();
-}
-
-void Engine::eject() {
-    m_backend->eject();
 }
 
 void Engine::setAltSpeed(bool on) {

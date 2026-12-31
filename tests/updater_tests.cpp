@@ -1246,7 +1246,8 @@ private slots:
         QCOMPARE(updates.items().size(), 1);
         QVERIFY(w.terminals.isEmpty()); // nothing happens without the click
         updates.install("system");
-        QCOMPARE(w.terminals, (QList<QStringList>{{w.o.appBinary, "update", "--finish"}}));
+        QVERIFY(w.terminals.isEmpty());
+        QVERIFY2(updates.progressText().contains("cmake --install"), qPrintable(updates.progressText()));
         QCOMPARE(w.at("sudo"), -1);
         QCOMPARE(w.at("install-system"), -1);
         // Done in the terminal: the window notices by itself.
@@ -1258,51 +1259,10 @@ private slots:
         World w;
         installedSystem(w, systemRevision(w.o.systemDir));
         QVERIFY(w.install(w.echoItem()));
-        QCOMPARE(read(w.o.systemDir + "/bin/install-system"), QByteArray("new installer"));
         QCOMPARE(read(w.o.systemDir + "/share/system/echo-torrent-engine.service.in"), QByteArray("new unit"));
         QVERIFY(systemOld(w.o));
         QVERIFY2(w.last().text.contains("Finish update"), qPrintable(w.last().text));
         QCOMPARE(w.at("sudo"), -1);
-    }
-
-    // What bin/install-system records is what Echo computes.
-    void theInstallerRecordsTheSameRevision() {
-        const QString script = QFINDTESTDATA("../bin/install-system");
-        const QString source = QDir::cleanPath(QFileInfo(script).absolutePath() + "/..");
-        QTemporaryDir dir;
-        QProcess installer;
-        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
-        environment.insert("DESTDIR", dir.filePath("root"));
-        environment.insert("HOME", "/home/someone");
-        installer.setProcessEnvironment(environment);
-        installer.start(script, {"--yes", "--binary", "/usr/bin/true"});
-        QVERIFY(installer.waitForFinished(30000));
-        QVERIFY2(installer.exitCode() == 0, installer.readAllStandardError().constData());
-        const QByteArray recorded = read(dir.filePath("root/etc/echo-torrent/system-revision")).trimmed();
-        QCOMPARE(QString::fromLatin1(recorded), systemRevision(source));
-        QByteArray said = installer.readAllStandardOutput();
-        QVERIFY2(said.contains("new, or not readable"), said.constData());
-
-        installer.start(script, {"--yes", "--binary", "/usr/bin/false"});
-        QVERIFY(installer.waitForFinished(30000));
-        said = installer.readAllStandardOutput();
-        QVERIFY2(said.contains("--- installed /etc/systemd/system/echo-torrent-engine.service"), said.constData());
-        QVERIFY(said.contains("+ExecStartPre=") || said.contains("+ExecStart="));
-        QVERIFY(said.contains("/etc/echo-torrent/resolv.conf: unchanged"));
-    }
-
-    // Whatever the installer writes, the uninstaller takes away.
-    void uninstallingLeavesNoFileBehind() {
-        const QString script = QFINDTESTDATA("../bin/install-system");
-        QTemporaryDir dir;
-        const QStringList environment{"DESTDIR=" + dir.filePath("root"), "HOME=" + dir.filePath("home")};
-        QVERIFY(QDir().mkpath(dir.filePath("home")));
-        const Ran in = Update::runProcess({script, "--yes", "--binary", "/usr/bin/true"}, environment, 30000);
-        QVERIFY2(in.code == 0, in.err.constData());
-        const Ran out = Update::runProcess({QFileInfo(script).path() + "/uninstall-system", "--yes"}, environment, 30000);
-        QVERIFY2(out.code == 0, out.err.constData());
-        QDirIterator left(dir.filePath("root"), QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
-        QVERIFY2(!left.hasNext(), qPrintable(left.next()));
     }
 
     // ---- an Echo update that would take the engine down
@@ -1372,8 +1332,27 @@ private slots:
         QCOMPARE(updates.state(), Updates::Available);
         QCOMPARE(updates.items()[0].toMap().value("latest").toString(), QString("folders"));
         QVERIFY2(updates.progressText().contains("into your folders"), qPrintable(updates.progressText()));
+        updates.install("system");
+        QVERIFY(w.terminals.isEmpty());
+        QVERIFY2(!updates.progressText().contains("cmake --install"), qPrintable(updates.progressText()));
+        QVERIFY2(!updates.progressText().contains("Reinstall Echo"), qPrintable(updates.progressText()));
         shut = false; // the installer has run
         QTRY_COMPARE_WITH_TIMEOUT(updates.state(), Updates::Idle, 8000);
+    }
+
+    void packagedOldSystemFilesSayReinstallWithoutTerminal() {
+        World w;
+        w.o.packageUpdate = "paru -Syu echo-torrent";
+        installedSystem(w, "0000");
+        QVERIFY(systemOld(w.o));
+        QVERIFY(systemFilesOld(w.o));
+        Updates updates(w.o, {});
+        QCOMPARE(updates.state(), Updates::Available);
+        QCOMPARE(updates.items()[0].toMap().value("latest").toString(), QString());
+        updates.install("system");
+        QVERIFY(w.terminals.isEmpty());
+        QVERIFY2(updates.progressText().contains("Reinstall Echo"), qPrintable(updates.progressText()));
+        QVERIFY2(updates.progressText().contains("paru -Syu echo-torrent"), qPrintable(updates.progressText()));
     }
 
     static void everythingOld(const World &w) {
@@ -1388,7 +1367,7 @@ private slots:
         QCOMPARE(read(w.o.appBinary), QByteArray("0.2.0"));
         QCOMPARE(read(w.o.recipeDir + "/build-engine.cmake"), QByteArray("new build"));
         QCOMPARE(read(w.o.recipeDir + "/version.cmake"), newRecipe);
-        QCOMPARE(read(w.o.systemDir + "/bin/install-system"), QByteArray("new installer"));
+        QCOMPARE(read(w.o.systemDir + "/share/system/echo-torrent-engine.service.in"), QByteArray("new unit"));
     }
 
     void aRestartThatFailsPutsEverythingBack() {
@@ -1621,7 +1600,7 @@ private slots:
         QCOMPARE(installed, said.isEmpty());
         if (installed) {
             QCOMPARE(read(u.w.o.appBinary), QByteArray("0.2.0"));
-            QCOMPARE(read(u.w.o.systemDir + "/bin/install-system"), QByteArray("new installer"));
+            QCOMPARE(read(u.w.o.systemDir + "/share/system/echo-torrent-engine.service.in"), QByteArray("new unit"));
             // Built to remember which key it was verified with.
             QVERIFY(u.w.at("-DECHO_TORRENT_SIGNED_BY=" + u.pub("release")) >= 0);
             return;
@@ -1660,7 +1639,7 @@ private slots:
         if (how == "unit")
             write(o.systemDir + "/share/system/echo-torrent-engine.service.in", "[Service]\nExecStart=/tmp/x");
         if (how == "installer")
-            write(o.systemDir + "/bin/install-system", "#!/bin/sh\nsudo id");
+            QSKIP("bin/install-system was retired in Echo 1.0");
         if (how == "added")
             write(o.systemDir + "/share/system/extra", "x");
         if (how == "proof")
@@ -1678,8 +1657,6 @@ private slots:
             return;
         }
         QCOMPARE(problem, QString());
-        QCOMPARE(read(out.filePath("bin/install-system")), QByteArray("new installer"));
-        QVERIFY(QFileInfo(out.filePath("bin/install-system")).isExecutable());
         QCOMPARE(read(out.filePath("share/system/echo-torrent-engine.service.in")), QByteArray("new unit"));
     }
 
@@ -1800,6 +1777,17 @@ private slots:
         QCOMPARE(items.size(), 1);
         QCOMPARE(items[0].kind, QString("system"));
         QCOMPARE(items[0].latest, QString("restart"));
+        Updates updates(w.o, {});
+        QCOMPARE(updates.state(), Updates::Available);
+        updates.install("system");
+        QCOMPARE(w.terminals.size(), 1);
+        QCOMPARE(w.terminals[0], (QStringList{w.o.appBinary, "update", "--finish"}));
+        QVERIFY2(!updates.progressText().contains("Reinstall Echo"), qPrintable(updates.progressText()));
+        w.o.terminal = [](const QStringList &) { return false; };
+        Updates noTerminal(w.o, {});
+        noTerminal.install("system");
+        QVERIFY2(noTerminal.progressText().contains("update --finish"), qPrintable(noTerminal.progressText()));
+        QVERIFY2(!noTerminal.progressText().contains("choose Finish update"), qPrintable(noTerminal.progressText()));
         startedAt(3600);
         QVERIFY(!engineStale(w.o));
         QVERIFY(QFile::remove(w.o.socketFile));
@@ -1814,10 +1802,10 @@ private slots:
                 mode |= QFile::ExeOwner | QFile::ExeGroup | QFile::ExeOther;
             return QFile::setPermissions(path, mode);
         };
-        for (const char *folder : {"", "/bin", "/share", "/share/system"})
+        for (const char *folder : {"", "/share", "/share/system"})
             QVERIFY(plain(w.o.systemDir + folder, true));
         const QString unit = w.o.systemDir + "/share/system/echo-torrent-engine.service.in";
-        QVERIFY(plain(unit, false) && plain(w.o.systemDir + "/bin/install-system", false));
+        QVERIFY(plain(unit, false));
         w.o.packageOwner = ::getuid();
         QCOMPARE(packagedSystemFiles(w.o), QString());
         w.o.packageOwner = ::getuid() + 1; // somebody else's
@@ -1836,6 +1824,34 @@ private slots:
         QVERIFY(!w.o.enabled());
         updates.check(); // by hand it still looks
         QTRY_VERIFY(w.urlsAsked > 0);
+    }
+
+    void finishRestartsStaleEngineWhenOnlyFoldersAreShut() {
+        World w;
+        w.o.packageUpdate = "paru -Syu echo-torrent";
+        installedSystem(w, systemRevision(w.o.systemDir));
+        w.o.foldersShut = [] { return true; };
+        w.o.socketFile = w.dir.filePath("run/rpc.sock");
+        write(w.o.socketFile, "");
+        QFile socket(w.o.socketFile);
+        QVERIFY(socket.open(QIODevice::ReadWrite));
+        QVERIFY(socket.setFileTime(QDateTime::currentDateTime().addSecs(-3600), QFileDevice::FileModificationTime));
+        socket.close();
+
+        QVERIFY(!systemFilesOld(w.o));
+        QVERIFY(systemOld(w.o));
+        QVERIFY(engineStale(w.o));
+
+        QString outText;
+        QString errText;
+        QTextStream out(&outText);
+        QTextStream err(&errText);
+        const int code = finish(w.o, out, err);
+        QCOMPARE(code, 0);
+        QVERIFY2(outText.contains("restarted"), qPrintable(outText));
+        QVERIFY2(!errText.contains("Reinstall Echo"), qPrintable(errText));
+        QVERIFY(w.asked("stop"));
+        QVERIFY(w.asked("start"));
     }
 };
 

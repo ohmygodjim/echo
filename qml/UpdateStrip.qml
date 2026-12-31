@@ -10,6 +10,7 @@ Rectangle {
     id: strip
 
     property var updates: null
+    property bool lockUpdate: false // an older VPN lock: "Update lock" is what finishes it
     property real maxWidth: 820
     property int gutter: 24
     property string appFontFamily: "monospace"
@@ -51,6 +52,7 @@ Rectangle {
     readonly property bool activeState: strip.updateState === "available" || strip.updateState === "building"
                                         || strip.updateState === "ready" || strip.updateState === "failed"
     visible: strip.activeState && strip.dismissedKey !== strip.currentKey
+             && !(strip.lockUpdate && strip.needsFinishing)
 
     Layout.fillWidth: true
     implicitHeight: innerRow.implicitHeight + 14
@@ -158,11 +160,14 @@ Rectangle {
         }
 
         AccentButton {
+            objectName: strip.itemLatest === "folders" ? "allowFoldersButton" : "finishUpdateButton"
             visible: strip.needsFinishing
             text: strip.itemLatest === "folders" ? qsTr("Allow folders") : qsTr("Finish update")
             fontPixelSize: Math.max(10, Theme.textSize - 2)
             onClicked: {
-                if (strip.updates)
+                if (strip.itemLatest === "folders")
+                    Setup.applyFolders()
+                else if (strip.updates)
                     strip.updates.install("system")
             }
         }

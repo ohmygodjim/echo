@@ -12,11 +12,19 @@ Rectangle {
 
     property var vpn: null
     property var setup: null
+    // Replacing an older lock: folders and films stay as they are, so only the VPN
+    // is asked for.
+    readonly property bool updating: Boolean(card.setup && card.setup.lockUpdate === true)
+    property bool updateStarted: false
+    property string updateText: ""
+    signal later()
     property string appFontFamily: "monospace"
 
     property string pickedInterface: ""
     property string pickedProvider: ""
-    property bool filmsEnabled: false
+    // What is saved, which the backend reads after the card is made, until the
+    // switch is used.
+    property bool filmsEnabled: card.setup ? card.setup.filmsEnabled === true : false
     property bool autoRenameFilms: false
 
     readonly property bool isApplying: card.setup ? card.setup.applying === true : false
@@ -39,8 +47,6 @@ Rectangle {
     readonly property color errorColor: ColorUtil.semanticOn(Theme.colors.red !== undefined ? Theme.colors.red : Theme.accent, Theme.foreground, card.surfaceColor, 4.6)
 
     Component.onCompleted: {
-        if (card.setup)
-            card.filmsEnabled = card.setup.filmsEnabled === true
         if (card.visible)
             card.forceActiveFocus()
     }
@@ -55,7 +61,7 @@ Rectangle {
         ignoreUnknownSignals: true
 
         function onSetupFinished(ok) {
-            if (ok)
+            if (ok && !card.updateStarted)
                 Movies.autoRename = card.filmsEnabled && card.autoRenameFilms
         }
 
@@ -210,12 +216,24 @@ Rectangle {
             }
 
             Label {
+                visible: !card.updating
                 Layout.fillWidth: true
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 color: card.mutedColor
                 font.pixelSize: Theme.textSize
                 text: qsTr("Pick your VPN and where downloads go. Change these in Settings anytime.")
+            }
+
+            Label {
+                objectName: "lockUpdateNote"
+                visible: card.updating
+                Layout.fillWidth: true
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: card.mutedColor
+                font.pixelSize: Theme.textSize
+                text: card.updateText
             }
         }
 
@@ -280,6 +298,8 @@ Rectangle {
 
         // Group 2 — Download folder
         ColumnLayout {
+            objectName: "setupFolders"
+            visible: !card.updating
             Layout.fillWidth: true
             spacing: 8
 
@@ -332,6 +352,8 @@ Rectangle {
 
         // Group 3 — Films (optional)
         ColumnLayout {
+            objectName: "setupFilms"
+            visible: !card.updating
             Layout.fillWidth: true
             spacing: 8
 
@@ -397,6 +419,7 @@ Rectangle {
 
         // Error line
         Label {
+            objectName: "setupError"
             visible: card.lastError.length > 0
             Layout.fillWidth: true
             textFormat: Text.PlainText
@@ -412,11 +435,20 @@ Rectangle {
 
             Item { Layout.fillWidth: true }
 
+            EchoButton {
+                objectName: "lockUpdateLater"
+                visible: card.updating
+                bordered: true
+                text: qsTr("Not now")
+                onClicked: card.later()
+            }
+
             AccentButton {
                 text: qsTr("Lock VPN & Start Engine")
                 enabled: card.hasValidVpn && !card.isApplying
                 onClicked: {
                     if (card.setup && typeof card.setup.runSetup === "function") {
+                        card.updateStarted = card.updating
                         card.setup.runSetup(
                             card.pickedInterface,
                             card.pickedProvider,

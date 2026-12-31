@@ -8,12 +8,12 @@
 #
 #   bin/uninstall [--prefix FOLDER] [--settings] [--dry-run] [--yes]
 #
-# --prefix is what you gave cmake --install; ~/.local if you don't say.
+# --prefix is what you gave cmake --install; /usr if you don't say.
 # DESTDIR=folder removes from below that folder, without root or systemd.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-prefix="$HOME/.local" settings=0 dry=0 yes=0
+prefix="/usr" settings=0 dry=0 yes=0
 while (($#)); do
   case "$1" in
     --prefix) prefix="${2:?--prefix needs a folder}"; shift ;;
@@ -27,22 +27,34 @@ while (($#)); do
 done
 die() { echo "uninstall: $*" >&2; exit 1; }
 dest="${DESTDIR:-}"
-[[ $EUID -ne 0 || -n $dest ]] || die "run it as your own user, not as root; it asks sudo itself"
 [[ $prefix == /* && $prefix != / ]] || die "--prefix must be a full path: $prefix"
 prefix="${prefix%/}"
 if [[ -z $dest ]] && command -v pacman >/dev/null && pacman -Qqo "$prefix/bin/echo-torrent" >/dev/null 2>&1; then
   die "$prefix/bin/echo-torrent belongs to a package; remove it with: sudo pacman -Rs echo-torrent"
 fi
 
+as_root=()
+if [[ -z $dest && $EUID -ne 0 ]]; then as_root=(sudo); fi
+
+shopt -s nullglob
+sys_units=()
+for unit in "$dest$prefix"/lib/systemd/system/echo-torrent-*.service \
+            "$dest$prefix"/lib/systemd/system/echo-torrent-*.timer \
+            "$dest$prefix"/lib/systemd/system/echo-torrent-engine@.service; do
+  sys_units+=("${unit#"$dest"}")
+done
+
 app=(
   "$prefix/bin/echo-torrent"
   "$prefix/bin/echo-torrent.new"
   "$prefix/bin/echo-torrent.previous"
   "$prefix/lib/echo-torrent"
+  "${sys_units[@]}"
   "$prefix/lib/systemd/user/echo-torrent-prepare.service"
   "$prefix/lib/systemd/user/echo-torrent-tray.service"
   "$prefix/share/systemd/user/echo-torrent-prepare.service"
   "$prefix/share/systemd/user/echo-torrent-tray.service"
+  "$prefix/share/polkit-1/actions/echotorrent.lock.policy"
   "$prefix/share/applications/echo-torrent.desktop"
   "$prefix/share/icons/hicolor/scalable/apps/echo-torrent.svg"
   "$prefix/share/licenses/echo-torrent"
@@ -65,17 +77,31 @@ if ! ((yes)); then
   [[ $answer == [yY] ]] || { echo "Nothing was changed."; exit 130; }
 fi
 
+remover="$dest$prefix/lib/echo-torrent/remove-system"
+[[ -x $remover ]] || remover="$root/bin/remove-system"
+
 if [[ -z $dest ]]; then
-  systemctl --user disable --now echo-torrent-prepare.service echo-torrent-tray.service 2>/dev/null || true
-  sudo "$root/bin/remove-system"
+  if [[ -z ${ECHO_UNINSTALL_NO_SYSTEMD:-} ]]; then
+    systemctl --user disable --now echo-torrent-prepare.service echo-torrent-tray.service 2>/dev/null || true
+  fi
+  if ! "${as_root[@]}" "$remover"; then
+    die "remove-system failed; leaving installed files in place."
+  fi
   if [[ -d $widget ]] && command -v omarchy >/dev/null; then omarchy plugin disable echotorrent.bar || true; fi
 else
-  DESTDIR="$dest" "$root/bin/remove-system"
+  if ! DESTDIR="$dest" "$remover"; then
+    die "remove-system failed; leaving installed files in place."
+  fi
 fi
-as_root=()
-[[ -n $dest || ! -e $prefix || -w $prefix ]] || as_root=(sudo)
-"${as_root[@]}" rm -rf -- "${app[@]/#/$dest}"
+rm_as_root=()
+[[ -n $dest || ! -e $prefix || -w $prefix || $EUID -eq 0 ]] || rm_as_root=(sudo)
+"${rm_as_root[@]}" rm -rf -- "${app[@]/#/$dest}"
 rm -rf -- "$dest$widget"
 ((!settings)) || rm -rf -- "${mine[@]/#/$dest}"
-[[ -n $dest ]] || systemctl --user daemon-reload || true
+if [[ -z $dest && -z ${ECHO_UNINSTALL_NO_SYSTEMD:-} ]]; then
+  if ((${#sys_units[@]})); then
+    "${as_root[@]}" systemctl daemon-reload 2>/dev/null || true
+  fi
+  systemctl --user daemon-reload 2>/dev/null || true
+fi
 echo "Done."

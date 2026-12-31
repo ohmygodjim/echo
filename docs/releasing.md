@@ -21,7 +21,7 @@ default. The private key is in no repository.
 - If the key is lost or stolen, installed copies trust only the old one. Make a
   new key (`ssh-keygen -t ed25519`), commit its public half, and on each machine
   install by hand from a checkout you have looked over (`cmake --install`, then
-  `bin/install-system`).
+  `echo-lock`).
 
 A fork needs its own key in `share/echo-release.pub` and its own repository
 address (the `ECHO_TORRENT_REMOTE` CMake setting).

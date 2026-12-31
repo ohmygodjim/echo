@@ -558,9 +558,6 @@ QList<NewFile> recipeIn(const QString &source) {
 
 QList<NewFile> systemFilesIn(const QString &source, const QString &proof) {
     QList<NewFile> files;
-    if (!QFileInfo::exists(source + "/bin/install-system"))
-        return files;
-    files << NewFile{source + "/bin/install-system", "bin/install-system", true};
     const QDir share(source + "/share/system");
     for (const QString &name : share.entryList(QDir::Files))
         files << NewFile{share.filePath(name), "share/system/" + name};
@@ -1472,9 +1469,11 @@ void recoverInBackground() {
 }
 
 QString systemRevision(const QString &dir) {
-    QStringList files{"bin/install-system"};
+    QStringList files;
     for (const QString &name : QDir(dir + "/share/system").entryList(QDir::Files, QDir::Name))
         files << "share/system/" + name;
+    if (files.isEmpty())
+        return {};
     QByteArray sums;
     for (const QString &name : std::as_const(files)) {
         QFile file(dir + "/" + name);
@@ -1549,8 +1548,7 @@ bool unfinished(const Options &o) {
 QString packagedSystemFiles(const Options &o) {
     const QString bad = Words::tr("The system files aren't as the package installed them, so nothing was run. "
                                   "Reinstall the package");
-    QStringList paths{o.systemDir, o.systemDir + "/bin", o.systemDir + "/bin/install-system", o.systemDir + "/share",
-                      o.systemDir + "/share/system"};
+    QStringList paths{o.systemDir, o.systemDir + "/share", o.systemDir + "/share/system"};
     const QDir share(o.systemDir + "/share/system");
     for (const QString &name : share.entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
         paths << share.filePath(name);
@@ -1717,9 +1715,8 @@ QString verifiedSystemFiles(const Options &o, const QString &folder) {
         return whole ? entriesOf(data, length) : QHash<QString, Entry>();
     };
     const QHash<QString, Entry> root = tree(treeOf(commit));
-    const QHash<QString, Entry> bin = tree(root.value("bin").id);
     const QHash<QString, Entry> system = tree(tree(root.value("share").id).value("system").id);
-    if (!whole || !bin.value("install-system").isFile() || system.isEmpty())
+    if (!whole || system.isEmpty())
         return missing;
     QStringList staged = QDir(o.systemDir + "/share/system").entryList(QDir::AllEntries | QDir::Hidden
                                                                        | QDir::System | QDir::NoDotAndDotDot);
@@ -1732,14 +1729,11 @@ QString verifiedSystemFiles(const Options &o, const QString &folder) {
         const QByteArray data = readAll(o.systemDir + "/" + name);
         return entry.isFile() && objectId("blob", data, length) == entry.id && writeAll(folder + "/" + name, data);
     };
-    if (!copy("bin/install-system", bin.value("install-system")))
-        return changed;
     for (const QString &name : std::as_const(wanted)) {
         if (!copy("share/system/" + name, system.value(name)))
             return changed;
     }
-    QFile installer(folder + "/bin/install-system");
-    return installer.setPermissions(installer.permissions() | QFile::ExeOwner) ? QString() : changed;
+    return QString();
 }
 
 bool install(const Options &o, const Item &item, const std::function<void(const Progress &)> &report) {
@@ -1965,12 +1959,30 @@ void Updates::install(const QString &kind) {
         || std::none_of(m_items.begin(), m_items.end(), [&](const Update::Item &i) { return i.kind == kind; }))
         return;
     if (kind == "system") {
-        // Never as root from here: the installer asks, in a terminal.
+        const auto it = std::find_if(m_items.begin(), m_items.end(),
+                                     [](const Update::Item &i) { return i.kind == "system"; });
+        const QString latest = it != m_items.end() ? it->latest : QString();
+        if (latest == "folders")
+            return;
+        if (latest == "restart") {
+            if (m_scenario.isEmpty()) {
+                const bool opened = m_options.terminal
+                    && m_options.terminal({m_options.appBinary, "update", "--finish"});
+                m_text = opened ? Words::tr("A terminal was opened to finish the update")
+                                : Words::tr("Run this in a terminal to finish the update: %1 update --finish")
+                                      .arg(m_options.appBinary);
+                emit changed();
+            }
+            return;
+        }
         if (m_scenario.isEmpty()) {
-            const bool opened = m_options.terminal
-                && m_options.terminal({m_options.appBinary, "update", "--finish"});
-            m_text = opened ? Words::tr("A terminal was opened to finish the update")
-                            : Words::tr("Open Echo's Updates panel and choose Finish update");
+            if (!m_options.packageUpdate.isEmpty()) {
+                m_text = Words::tr("Reinstall Echo with your package manager to update its system files: %1")
+                             .arg(m_options.packageUpdate);
+            } else {
+                m_text = Words::tr("Rebuild and reinstall Echo to update its system files: "
+                                   "sudo cmake --install build --prefix /usr");
+            }
             emit changed();
         }
         return;
@@ -2114,10 +2126,54 @@ void Updates::fake(const QString &scenario) {
 
 // ---- The command line --------------------------------------------------------
 
+int Update::finish(const Update::Options &options, QTextStream &out, QTextStream &err) {
+    // From a signed release, what runs is a fresh copy of exactly what was
+    // signed.
+    QTemporaryDir checked;
+    QString from = options.systemDir;
+    if (!Update::systemFilesOld(options) && Update::engineStale(options)) {
+        const Update::Item item{"system", {}, {}, false, {}, {}};
+        const std::function<void(const Update::Progress &)> say = [&](const Update::Progress &progress) {
+            out << progress.text << Qt::endl;
+        };
+        return Job{options, item, say}.restartStale() ? 0 : 1;
+    }
+    if (!options.packageUpdate.isEmpty()) {
+        const QString problem = Update::packagedSystemFiles(options);
+        if (!problem.isEmpty()) {
+            err << problem << Qt::endl;
+            return 1;
+        }
+        out << Words::tr("These files came with the installed package.") << Qt::endl;
+    } else if (options.signedBy.isEmpty()) {
+        out << Words::tr("This copy of Echo was built by hand: these are your build's own files, not a release "
+                         "Echo checked.")
+            << Qt::endl;
+    } else {
+        const QString problem = Update::verifiedSystemFiles(options, checked.path());
+        if (!problem.isEmpty()) {
+            err << problem << Qt::endl;
+            return 1;
+        }
+        from = checked.path();
+        out << Words::tr("These files match the signed release.") << Qt::endl;
+    }
+    if (!options.packageUpdate.isEmpty()) {
+        err << Words::tr("Reinstall Echo with your package manager to update its system files: %1")
+                   .arg(options.packageUpdate)
+            << Qt::endl;
+    } else {
+        err << Words::tr("Rebuild and reinstall Echo to update its system files: "
+                         "sudo cmake --install build --prefix /usr")
+            << Qt::endl;
+    }
+    return 1;
+}
+
 int runUpdateCommand(int argc, char *argv[]) {
     QCoreApplication app(argc, argv);
     app.setApplicationName("echo-torrent");
-    app.setApplicationVersion("1.0.1"); // main.cpp's describe()
+    app.setApplicationVersion("1.1.0"); // main.cpp's describe()
     Translator translator;
     app.installTranslator(&translator);
     QStringList arguments = app.arguments().mid(1);
@@ -2189,49 +2245,7 @@ int runUpdateCommand(int argc, char *argv[]) {
         // In the user's terminal: the installer says what it writes, asks, and
         // uses sudo itself.
         const Update::Options options = Update::Options::fromEnvironment();
-        // From a signed release, what runs is a fresh copy of exactly what was
-        // signed.
-        QTemporaryDir checked;
-        QString from = options.systemDir;
-        if (!options.packageUpdate.isEmpty()) {
-            if (!Update::systemOld(options) && Update::engineStale(options)) {
-                const Update::Item item{"system", {}, {}, false, {}, {}};
-                const std::function<void(const Update::Progress &)> say = [&](const Update::Progress &progress) {
-                    out << progress.text << Qt::endl;
-                };
-                return Job{options, item, say}.restartStale() ? 0 : 1;
-            }
-            const QString problem = Update::packagedSystemFiles(options);
-            if (!problem.isEmpty()) {
-                err << problem << Qt::endl;
-                return 1;
-            }
-            out << Words::tr("These files came with the installed package.") << Qt::endl;
-        } else if (options.signedBy.isEmpty()) {
-            out << Words::tr("This copy of Echo was built by hand: these are your build's own files, not a release "
-                             "Echo checked.")
-                << Qt::endl;
-        } else {
-            const QString problem = Update::verifiedSystemFiles(options, checked.path());
-            if (!problem.isEmpty()) {
-                err << problem << Qt::endl;
-                return 1;
-            }
-            from = checked.path();
-            out << Words::tr("These files match the signed release.") << Qt::endl;
-        }
-        const QString installer = from + "/bin/install-system";
-        if (!QFileInfo::exists(installer)) {
-            err << Words::tr("The installer for the system files is missing") << Qt::endl;
-            return 1;
-        }
-        QProcess process;
-        process.setProcessChannelMode(QProcess::ForwardedChannels);
-        process.setInputChannelMode(QProcess::ForwardedInputChannel);
-        process.start(installer, {"--binary", options.appBinary});
-        if (!process.waitForFinished(15 * 60 * 1000))
-            return 1; // the destructor ends it
-        return process.exitStatus() == QProcess::NormalExit ? process.exitCode() : 1;
+        return Update::finish(options, out, err);
     }
     if (arguments.size() == 2 && arguments[0] == "--install"
         && (arguments[1] == "echo" || arguments[1] == "engine")) {

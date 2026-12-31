@@ -18,7 +18,6 @@
 #include <unistd.h>
 
 #include "held.h"
-#include "holders.h"
 #include "movienames.h"
 #include "pending.h"
 #include "probe.h"
@@ -83,7 +82,6 @@ int Keeper::step() {
     m_hurry = false;
     m_pid = m_options.findDaemon ? m_options.findDaemon(m_options.engineDir)
                                  : Probe::findDaemon(m_options.engineDir, m_pid);
-    eject();
     const Prepare::State state = m_store.read();
     bool waiting = false;
     for (const Prepare::Job &job : state.jobs)
@@ -136,8 +134,11 @@ int Keeper::step() {
     QStringList stale;
     for (auto it = queued.made.begin(); it != queued.made.end(); ++it)
         if (!present.contains(it.value()) && !queued.find(it.value())
-            && Drive::at(driveFor(it.key()), m_options.mountTable).usable && !QFileInfo::exists(it.key()))
-            stale << it.key();
+            && !QFileInfo::exists(it.key())) {
+            const Drive::Mount drive = Drive::at(driveFor(it.key()), m_options.mountTable);
+            if (drive.usable && !drive.unread)
+                stale << it.key();
+        }
     if (!stale.isEmpty())
         m_store.update([&](Prepare::State &s) {
             for (const QString &path : std::as_const(stale))
@@ -248,9 +249,10 @@ void Keeper::takeHeld() {
                 t.insert("status", 1); // running, as it was
                 if (!eligible(t))
                     continue;
+                // Only a new record is given a drive: one naming none stays so.
+                if (!s.drives.contains(mount))
+                    s.drives[mount].uuid = s.known.value(mount);
                 Prepare::Lost &lost = s.drives[mount];
-                if (lost.uuid.isEmpty())
-                    lost.uuid = s.known.value(mount);
                 if (!lost.resume.contains(hashOf(t)))
                     lost.resume << hashOf(t);
             }
@@ -307,6 +309,11 @@ void Keeper::guardDrives(const QJsonArray &list) {
         const bool remounted = drive.usable && m_seen.contains(mount) && m_seen[mount].id != drive.id;
         const bool recorded = state.drives.contains(mount);
 
+        // Not told yet which drive this is: nothing is recorded or resumed until
+        // the next round.
+        if (drive.usable && !remounted && drive.unread)
+            continue;
+
         if (!drive.usable) {
             for (const QJsonObject &t : std::as_const(it.value()))
                 m_checked.remove(hashOf(t));
@@ -322,18 +329,34 @@ void Keeper::guardDrives(const QJsonArray &list) {
                 if (!mount.isEmpty() && state.known.value(mount) != drive.uuid)
                     m_store.update([&](Prepare::State &s) { s.known.insert(mount, drive.uuid); });
             } else if (lostUuid.isEmpty() || lostUuid == drive.uuid) {
+                // A record naming no drive matches none: a torrent in it goes
+                // back only where its own files are, and else stays paused.
+                QStringList resume = state.drives.value(mount).resume, waiting;
+                if (lostUuid.isEmpty()) {
+                    QStringList there;
+                    for (const QJsonObject &t : std::as_const(it.value())) {
+                        const QString hash = hashOf(t);
+                        if (resume.contains(hash) && t.value("status").toInt() == 0)
+                            (filesThere(hash, t.value("download_dir").toString()) ? there : waiting) << hash;
+                    }
+                    resume = there;
+                    if (resume.isEmpty() && !waiting.isEmpty())
+                        continue;
+                }
                 // Its unit binds folders in as they are at a start.
                 if (m_options.foldersBound && !m_seen.contains(mount))
                     restartEngine();
                 // Back: checked first, then filled if need be, then started.
                 m_store.update([&](Prepare::State &s) {
-                    const QStringList resume = s.drives.value(mount).resume;
                     for (const QJsonObject &t : std::as_const(it.value()))
                         if (resume.contains(hashOf(t)) || s.find(hashOf(t))) {
                             Prepare::Job &job = s.add(hashOf(t));
                             job.verify = true;
                         }
-                    s.drives.remove(mount);
+                    if (waiting.isEmpty())
+                        s.drives.remove(mount);
+                    else
+                        s.drives[mount].resume = waiting;
                 });
             }
             // Another filesystem at the same place: what was lost stays lost.
@@ -347,9 +370,9 @@ void Keeper::guardDrives(const QJsonArray &list) {
         const QString uuid = m_seen.contains(mount) ? m_seen[mount].uuid : state.known.value(mount);
         if (!active.isEmpty() || recorded)
             m_store.update([&](Prepare::State &s) {
+                if (!s.drives.contains(mount))
+                    s.drives[mount].uuid = uuid;
                 Prepare::Lost &lost = s.drives[mount];
-                if (lost.uuid.isEmpty())
-                    lost.uuid = uuid;
                 for (const QString &hash : std::as_const(active))
                     if (!lost.resume.contains(hash))
                         lost.resume << hash;
@@ -360,6 +383,27 @@ void Keeper::guardDrives(const QJsonArray &list) {
             call("torrent_stop", {{"ids", running}});
         }
     }
+}
+
+// Every wanted file of it is in its folder, whole or in part.
+bool Keeper::filesThere(const QString &hash, const QString &folder) {
+    const RpcReply reply = call("torrent_get", {{"ids", QJsonArray{hash}},
+                                                {"fields", QJsonArray{"hash_string", "files", "file_stats"}}});
+    if (!reply.ok() || !m_options.ownFolder(folder))
+        return false;
+    const QJsonObject t = reply.result.value("torrents").toArray().at(0).toObject();
+    const QJsonArray files = t.value("files").toArray(), stats = t.value("file_stats").toArray();
+    qsizetype found = 0;
+    for (qsizetype i = 0; i < files.size(); ++i) {
+        if (!stats.at(i).toObject().value("wanted").toBool(true))
+            continue;
+        const Prepare::Found file =
+            Prepare::look(folder, files[i].toObject().value("name").toString(), m_options.ownRoots());
+        if (!file.whole && !file.part)
+            return false;
+        ++found;
+    }
+    return found > 0;
 }
 
 // A torrent that found its files gone keeps saying so once they are back,
@@ -393,37 +437,6 @@ void Keeper::checkAgain(const QString &mount, const QList<QJsonObject> &torrents
     }
 }
 
-// ---- Ejecting -----------------------------------------------------------------
-
-// Stops what runs or waits on the drive, and remembers it for its return.
-bool Keeper::pauseDrive(const QString &mount, bool &lateData) {
-    if (m_pid <= 0)
-        return true;
-    const RpcReply list = call("torrent_get", {{"fields", listFields}});
-    if (!list.ok())
-        return false;
-    const Prepare::Store::Writing hold(m_store);
-    QJsonArray running;
-    m_store.update([&](Prepare::State &s) {
-        Prepare::Lost &lost = s.drives[mount];
-        for (const QJsonValue &value : list.result.value("torrents").toArray()) {
-            const QJsonObject t = value.toObject();
-            const QString hash = hashOf(t);
-            // A magnet still staged waits there for the drive it is meant for.
-            if (driveFor(t.value("download_dir").toString()) != mount)
-                continue;
-            if (!t.value("webseeds").toArray().isEmpty() && t.value("left_until_done").toInteger() > 0)
-                lateData = true;
-            if (t.value("status").toInt() != 0)
-                running << hash;
-            if ((t.value("status").toInt() != 0 || s.find(hash)) && !lost.resume.contains(hash))
-                lost.resume << hash;
-            s.remove(hash);
-        }
-    });
-    return running.isEmpty() || call("torrent_stop", {{"ids", running}}).ok();
-}
-
 // The engine sometimes keeps a stopped torrent's file open for good.
 void Keeper::restartEngine() {
     if (m_options.restartCommand.isEmpty())
@@ -441,131 +454,6 @@ void Keeper::restartEngine() {
             return; // it wasn't restarted
         QThread::msleep(200);
     }
-}
-
-std::pair<QString, QString> Keeper::ejectDrive(const QString &mount) {
-    const Drive::Mount drive = Drive::at(mount, m_options.mountTable);
-    const Prepare::State had = m_store.read();
-    if (!drive.usable)
-        return {"done", {}};
-    m_store.update([&](Prepare::State &s) {
-        Prepare::Lost &lost = s.drives[mount];
-        // What an earlier departure left is this drive's only if it is that one.
-        if (!had.drives.value(mount).uuid.isEmpty() && had.drives.value(mount).uuid != drive.uuid)
-            lost.resume.clear();
-        lost.uuid = drive.uuid;
-    });
-    m_seen.remove(mount);
-
-    QElapsedTimer took, others;
-    took.start();
-    bool restarted = false;
-    QStringList names;
-    while (took.elapsed() < m_options.ejectEngineMs + 30000) {
-        bool lateData = false;
-        const bool paused = pauseDrive(mount, lateData);
-        bool engine = false, self = false;
-        names.clear();
-        for (const Holders::Holder &holder : Holders::of(drive.device, mount)) {
-            if (holder.pid == m_pid)
-                engine = true;
-            else if (holder.pid == ::getpid())
-                self = true;
-            else if (!names.contains(holder.name))
-                names << holder.name;
-        }
-        if (names.isEmpty())
-            others.invalidate();
-        else if (!others.isValid())
-            others.start();
-        // A stopped torrent's web seed requests go on, and what they bring is
-        // written wherever its folder then is: only a new engine has none.
-        if (paused && lateData && !restarted && names.isEmpty()) {
-            restartEngine();
-            restarted = true;
-            continue;
-        }
-        if (paused && !engine && !self) {
-            if (names.isEmpty()) {
-                QProcess unmount;
-                unmount.setProcessChannelMode(QProcess::MergedChannels);
-                unmount.start(m_options.unmountCommand.first(), m_options.unmountCommand.mid(1) << drive.source);
-                const bool ran = unmount.waitForFinished(120000) && unmount.exitStatus() == QProcess::NormalExit;
-                const QString said = QString::fromUtf8(unmount.readAll()).simplified().left(200);
-                if (ran && unmount.exitCode() == 0) {
-                    // Looked at: a filesystem still mounted anywhere isn't flushed.
-                    for (int i = 0; i < 25; ++i) {
-                        const QList<Holders::Holder> left = Holders::mounting(drive.device);
-                        // The engine's unit still has its folder bound in: a
-                        // new start of it doesn't.
-                        if (m_options.foldersBound && !restarted
-                            && std::any_of(left.cbegin(), left.cend(),
-                                           [this](const Holders::Holder &h) { return h.pid == m_pid; })) {
-                            restartEngine();
-                            restarted = true;
-                        }
-                        if (left.isEmpty()) {
-                            // The whole disk is unplugged, not one filesystem.
-                            const QStringList others =
-                                Holders::sameDisk(drive.device, m_options.mountTable, m_options.sysDevices);
-                            if (!others.isEmpty())
-                                return {"others", others.join(", ")};
-                            return {"done", {}};
-                        }
-                        names = {left.first().name};
-                        QThread::msleep(200);
-                    }
-                    return {"busy", names.first()};
-                }
-                if (!said.contains("busy", Qt::CaseInsensitive))
-                    return {"failed", said.isEmpty() ? unmount.errorString() : said};
-                if (!others.isValid())
-                    others.start(); // held by one that can't be looked into
-            }
-            if (others.isValid() && others.elapsed() >= m_options.ejectOthersMs)
-                return {"busy", names.join(", ")};
-        }
-        if (engine && !restarted && took.elapsed() >= m_options.ejectEngineMs) {
-            restartEngine();
-            restarted = true;
-        }
-        QThread::msleep(200);
-    }
-    return names.isEmpty() ? std::make_pair(QString("stuck"), QString()) : std::make_pair(QString("busy"), names.join(", "));
-}
-
-// Asked for by the window or the command line (Held::askEject); done here so
-// that it goes on with neither.
-void Keeper::eject() {
-    const Prepare::State state = m_store.read();
-    if (!state.ejecting())
-        return;
-    const qint64 id = state.eject.id;
-    const auto say = [&](const QString &phase, const QString &drive, const QString &detail) {
-        m_store.update([&](Prepare::State &s) {
-            if (s.eject.id == id)
-                s.eject = {id, phase, drive, detail, QDateTime::currentSecsSinceEpoch()};
-        });
-    };
-    m_filling = {};
-    m_plans.clear();
-    report({});
-    const QString mount = Held::driveToEject(m_options);
-    if (mount.isEmpty())
-        return say("none", {}, {});
-    const QString name = QFileInfo(mount).fileName();
-    say("working", name, {});
-    const auto [phase, detail] = ejectDrive(mount);
-    // "others" is unmounted too: what ran waits for the drive's return.
-    if (phase != "done" && phase != "others") {
-        // Still here: what was running goes on as it was.
-        m_store.update([&](Prepare::State &s) {
-            for (const QString &hash : s.drives.value(mount).resume)
-                s.add(hash);
-            s.drives.remove(mount);
-        });
-    }
-    say(phase, name, detail);
 }
 
 // ---- The queue ----------------------------------------------------------------
@@ -610,6 +498,12 @@ void Keeper::triage(const Prepare::Job &job, const QJsonObject &t, QList<Candida
     if (t.value("metadata_percent_complete").toDouble() < 1) {
         // A magnet has to run to learn what it holds. It waits in the staging
         // folder, or has been checked before.
+        const QString mount = driveFor(t.value("download_dir").toString());
+        if (!mount.isEmpty()) {
+            const Drive::Mount there = Drive::at(mount, m_options.mountTable);
+            if (there.usable && !there.unread && !job.uuid.isEmpty() && there.uuid != job.uuid)
+                return;
+        }
         m_hurry = true;
         if (status == 0) {
             const Prepare::Store::Writing hold(m_store);
@@ -621,10 +515,23 @@ void Keeper::triage(const Prepare::Job &job, const QJsonObject &t, QList<Candida
     const QString folder = t.value("download_dir").toString();
     const bool staged = folder == m_options.stagingDir();
     const QString target = staged ? m_options.downloadDir : folder;
+    const QString mount = driveFor(target);
     // Nothing is done for a drive that isn't there.
-    if (!Drive::at(driveFor(target), m_options.mountTable).usable || !QFileInfo(target).isDir()) {
+    const Drive::Mount there = Drive::at(mount, m_options.mountTable);
+    if (!there.usable || there.unread || !QFileInfo(target).isDir()) {
         m_stopped.remove(job.hash);
         return;
+    }
+    if (!mount.isEmpty()) {
+        if (job.uuid.isEmpty() && !there.uuid.isEmpty()) {
+            m_store.update([&](Prepare::State &s) {
+                if (Prepare::Job *queued = s.find(job.hash))
+                    queued->uuid = there.uuid;
+            });
+        } else if (!job.uuid.isEmpty() && there.uuid != job.uuid) {
+            m_stopped.remove(job.hash);
+            return;
+        }
     }
     // The engine names the folder, and this writes without its restrictions.
     if (!m_options.ownFolder(target))
@@ -770,7 +677,7 @@ bool Keeper::fill(Candidate &candidate) {
     const Prepare::State state = m_store.read();
     const Prepare::Job *job = state.find(candidate.hash);
     const RpcReply now = call("torrent_get", {{"ids", QJsonArray{candidate.hash}}, {"fields", QJsonArray{"status"}}});
-    if (!job || !job->error.isEmpty() || !drive.usable || !now.ok()
+    if (!job || !job->error.isEmpty() || !drive.usable || drive.unread || !now.ok()
         || now.result.value("torrents").toArray().at(0).toObject().value("status").toInt(-1) != 0) {
         m_filling = {};
         return false;

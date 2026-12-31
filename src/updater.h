@@ -97,8 +97,8 @@ struct Options {
     QString signedBy;
     QString recipeDir;    // build-engine.cmake, fetch-source.py and keys/
     QString echoVersion;
-    // The parts of Echo that need root: what would install them (bin/install-system
-    // and share/system/), and what it left behind the last time it was run.
+    // The parts of Echo that need root: share/system/ (echo-lock and its units),
+    // and what it left behind the last time it was run.
     QString systemDir;
     QString systemStamp;      // the revision installed
     QString systemUnit;       // the engine's unit file: there once installed
@@ -168,8 +168,7 @@ QString withoutCredentials(const QString &remote);
 // Asks both places. Blocking.
 Found check(const Options &options);
 
-// What identifies the system files in dir; empty if it holds none. The same
-// sum bin/install-system records.
+// What identifies the system files in dir; empty if it holds none.
 QString systemRevision(const QString &dir);
 // In a packaged copy, how to get item: nothing here installs it.
 QString howToUpdate(const Options &options, const Item &item);
@@ -187,6 +186,9 @@ QString packagedSystemFiles(const Options &options);
 bool systemOld(const Options &options);
 // The first of those alone.
 bool systemFilesOld(const Options &options);
+
+// The body of `echo-torrent update --finish`.
+int finish(const Options &options, QTextStream &out, QTextStream &err);
 
 // The last check, what was skipped, and when.
 struct Memory {

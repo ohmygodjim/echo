@@ -1,7 +1,7 @@
 # Maintainer: ohmygodjim
 
 pkgname=echo-torrent
-pkgver=1.0.1
+pkgver=1.1.0
 pkgrel=1
 pkgdesc='Torrent app and bar widget with its own Transmission engine, locked to your VPN'
 arch=('x86_64')
@@ -10,11 +10,11 @@ url='https://github.com/ohmygodjim/echo'
 license=('MIT' 'GPL-2.0-only OR GPL-3.0-only')
 depends=('bubblewrap' 'curl' 'diffutils' 'git' 'glibc' 'hicolor-icon-theme' 'iproute2' 'jq' 'libevent>=2.1.13'
          'libgcc' 'libstdc++' 'nftables' 'openssl' 'polkit' 'python' 'qt6-base' 'qt6-declarative'
-         'qt6-svg' 'sudo' 'systemd>=257' 'udisks2' 'wireguard-tools' 'xdg-utils')
+         'qt6-svg' 'sudo' 'systemd>=257' 'wireguard-tools' 'xdg-utils')
 makedepends=('cmake' 'git' 'openssh' 'pkgconf')
 optdepends=('ffmpeg: resolution and Dolby Vision in the names of finished films'
             'quickshell: the bar widget'
-            'networkmanager: connecting the VPN from Echo, and restarting the engine when it returns'
+            'networkmanager: connecting the VPN from Echo and checking NetworkManager-managed VPN profiles'
             'xdg-desktop-portal: the file and folder pickers'
             'nordvpn-bin: connect NordVPN from Echo (AUR)'
             'mullvad-vpn: connect Mullvad from Echo'
