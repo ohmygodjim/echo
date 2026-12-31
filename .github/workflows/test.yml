@@ -16,7 +16,7 @@ jobs:
     # ffprobe runs shut in by bubblewrap, which needs namespaces of its own.
     container:
       image: archlinux:latest
-      options: --privileged
+      options: --privileged --init
     defaults:
       run:
         shell: bash
