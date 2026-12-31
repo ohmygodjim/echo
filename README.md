@@ -59,7 +59,7 @@ Transmission's engine is built in, bound to your chosen tunnel, and held behind 
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/widget-light.png">
-  <img src="docs/screenshots/widget-dark.png" width="365" alt="The bar widget's popup with four torrents, Pause All and Open Echo">
+  <img src="docs/screenshots/widget-dark.png" width="365" alt="The bar widget showing 42% in the bar and its popup with three torrents, Pause All and Open Echo">
 </picture><br>
 <sub>Bar widget popup, following the desktop theme</sub>
 </p>
