@@ -182,17 +182,6 @@ Item {
         return false
     }
 
-    readonly property var singleDownloadingTorrent: {
-        let found = null
-        for (let i = 0; i < torrents.length; i++) {
-            if (torrents[i].state === "downloading") {
-                if (found !== null) return null
-                found = torrents[i]
-            }
-        }
-        return found
-    }
-
     readonly property bool glyphCrossed: !vpnConfigured || vpnPendingApply || vpnExposed || driveMissing || (vpnDown && hasTorrents)
 
     readonly property real glyphOpacity: {
@@ -207,20 +196,43 @@ Item {
         if (driveMissing) return tr("label.drive")
         if (vpnDown && hasTorrents) return tr("label.vpn")
         if (!engineRunning) return ""
-        if (anyPreparing && downRate <= 0) {
-            return activePreparingPct > 0
-                ? fmt("label.preparingPct", activePreparingPct)
-                : tr("label.preparing")
-        }
         if (downloadingCount > 0) {
-            const dl = "\u2193 " + formatCompactRate(downRate)
-            if (singleDownloadingTorrent !== null) {
-                const pct = Math.floor(Math.max(0, Math.min(1, Number(singleDownloadingTorrent.progress) || 0)) * 100)
-                return dl + " \u00B7 " + pct + "%"
+            let hasSizeBytes = false
+            for (let i = 0; i < torrents.length; i++) {
+                const t = torrents[i]
+                if (t.state === "downloading" && t.sizeBytes !== undefined && t.sizeBytes !== null) {
+                    hasSizeBytes = true
+                    break
+                }
             }
-            return dl
+            if (hasSizeBytes) {
+                let totalSize = 0
+                let totalDone = 0
+                for (let i = 0; i < torrents.length; i++) {
+                    const t = torrents[i]
+                    if (t.state !== "downloading") continue
+                    const size = Number(t.sizeBytes) || 0
+                    if (size <= 0) continue
+                    const rawDone = t.doneBytes !== undefined && t.doneBytes !== null
+                        ? (Number(t.doneBytes) || 0)
+                        : (Number(t.progress) || 0) * size
+                    const done = Math.max(0, Math.min(size, rawDone))
+                    totalSize += size
+                    totalDone += done
+                }
+                if (totalSize > 0) {
+                    return Math.floor(Math.max(0, Math.min(1, totalDone / totalSize)) * 100) + "%"
+                }
+                return ""
+            }
+            let sum = 0
+            for (let i = 0; i < torrents.length; i++) {
+                const t = torrents[i]
+                if (t.state !== "downloading") continue
+                sum += Math.max(0, Math.min(1, Number(t.progress) || 0))
+            }
+            return Math.floor((sum / downloadingCount) * 100) + "%"
         }
-        if (upRate >= 10240) return "\u2191 " + formatCompactRate(upRate)
         return ""
     }
 

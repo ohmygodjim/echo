@@ -13,6 +13,7 @@ BarWidget {
   moduleName: "echotorrent.bar"
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
+  readonly property real openPanelIndicatorWidth: !button.vertical && button.labelText !== "" ? button.paintedContentWidth : 0
 
   property bool popupOpen: false
   property color themeGreen: "#4ade80"

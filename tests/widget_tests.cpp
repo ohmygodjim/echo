@@ -1,6 +1,7 @@
 // The bar widget runs inside Omarchy's shell (or plain Quickshell), which CI
 // doesn't have, so everything verifiable without the compositor is checked here.
 #include <QFile>
+#include <QJSEngine>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
@@ -64,6 +65,53 @@ private slots:
         // Green seeding bar dimmed to 0.45 when vpnDown.
         QVERIFY(popup.contains("0.45"));
         QVERIFY(popup.contains("!root.core.vpnDown"));
+    }
+
+    // Runs the label's own JavaScript, so the sums are checked, not the wording.
+    void barLabelShowsOnlyThePercentageWhileDownloading_data() {
+        QTest::addColumn<QString>("state");
+        QTest::addColumn<QString>("label");
+        const auto row = [](const char *name, const QString &torrents, const char *label, const char *more = "") {
+            QTest::newRow(name) << QString("{torrents: %1, %2}").arg(torrents, more) << QString(label);
+        };
+        const QString one = "[{state: 'downloading', sizeBytes: 1000, doneBytes: 999}]";
+        row("floored", one, "99%");
+        row("by size", "[{state: 'downloading', sizeBytes: 900, doneBytes: 0},"
+                       " {state: 'downloading', sizeBytes: 100, doneBytes: 100},"
+                       " {state: 'seeding', sizeBytes: 5000, doneBytes: 5000}]", "10%");
+        row("one size unknown", "[{state: 'downloading', sizeBytes: 0, doneBytes: 0},"
+                                " {state: 'downloading', sizeBytes: 100, doneBytes: 50}]", "50%");
+        row("no size at all", "[{state: 'downloading', sizeBytes: 0, doneBytes: 0}]", "");
+        row("older app", "[{state: 'downloading', progress: 0.999}, {state: 'downloading', progress: 0.5}]", "74%");
+        row("checking", "[{state: 'checking', sizeBytes: 100, doneBytes: 50}]", "");
+        row("preparing", "[{state: 'preparing', progress: 0}]", "");
+        row("vpn", one, "label.vpn", "vpnExposed: true");
+        row("drive", one, "label.drive", "driveMissing: true");
+    }
+
+    void barLabelShowsOnlyThePercentageWhileDownloading() {
+        QFETCH(QString, state);
+        QFETCH(QString, label);
+        const QString core = readFile("core/EchoCore.qml");
+        const QString opening = "readonly property string barLabel: {";
+        const int start = core.indexOf(opening), end = core.indexOf("\n    }\n", start);
+        QVERIFY(start >= 0 && end > start);
+        const QString body = core.mid(start + opening.size(), end - start - opening.size());
+
+        QJSEngine engine;
+        const QJSValue result = engine.evaluate(
+            "(function() {"
+            " var s = Object.assign({vpnConfigured: true, vpnPendingApply: false, vpnExposed: false, vpnDown: false,"
+            "  driveMissing: false, engineRunning: true, hasTorrents: true,"
+            "  tr: function(key) { return key }}, " + state + ");"
+            " s.downloadingCount = s.torrents.filter(function(t) { return t.state === 'downloading' }).length;"
+            " with (s) {" + body + "} })()");
+        QVERIFY2(!result.isError(), qPrintable(result.toString()));
+        QCOMPARE(result.toString(), label);
+    }
+
+    void omarchyUnderlineFollowsTheLabel() {
+        QVERIFY(readFile("echotorrent.bar/BarWidget.qml").contains("openPanelIndicatorWidth"));
     }
 
     void showsEveryPopupTextAsPlain() {

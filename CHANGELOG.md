@@ -4,6 +4,10 @@
 
 - **Sizes in status:** `echo-torrent status --json` gives each torrent's
   `sizeBytes` and `doneBytes`.
+- **Bar label:** While downloading, the bar widget shows only how far along the
+  downloads are, as a percentage of their total size; speeds stay in the popup.
+  It no longer shows "Prep…" or the upload speed. In the Omarchy bar, the
+  open-popup underline now spans the icon and the percentage.
 
 ## 1.1.0 — 2026-12-31
 
