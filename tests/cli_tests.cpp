@@ -176,7 +176,7 @@ private slots:
     }
 
     void helpAndVersionNeedNoBackend() {
-        QCOMPARE(echoTorrent("no-such-scenario", {"--version"}).out, QByteArray("echo-torrent 1.2.0\n"));
+        QCOMPARE(echoTorrent("no-such-scenario", {"--version"}).out, QByteArray("echo-torrent 1.2.1\n"));
         QVERIFY(echoTorrent("no-such-scenario", {"--help"}).out.contains("echo-torrent status"));
     }
 

@@ -1,5 +1,12 @@
 # Changes
 
+## 1.2.1 — 2026-12-31
+
+- **Settings:** Settings can be closed with the mouse again. Click anywhere else
+  in Echo, or the menu button, and it closes. Ctrl+, now closes it as well as
+  opening it.
+- **Esc:** Esc now closes Settings when it was opened from the menu.
+
 ## 1.2.0 — 2026-12-31
 
 - **Menu:** A button at the top right holds Settings, Keyboard shortcuts and
