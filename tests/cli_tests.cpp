@@ -105,9 +105,39 @@ private slots:
         QVERIFY(status.value("down").isDouble() && status.value("up").isDouble());
         for (const QJsonValue &value : status.value("torrents").toArray()) {
             QStringList keys = value.toObject().keys();
-            QCOMPARE(keys, (QStringList{"down", "error", "eta", "hash", "name", "pending", "prepareAhead", "prepareEta",
-                                        "prepareRate", "prepareTotal", "preparedBytes", "progress", "state", "up"}));
+            QCOMPARE(keys, (QStringList{"doneBytes", "down", "error", "eta", "hash", "name", "pending", "prepareAhead", "prepareEta",
+                                        "prepareRate", "prepareTotal", "preparedBytes", "progress", "sizeBytes",
+                                        "state", "up"}));
         }
+    }
+
+    // The widget adds these up into one percentage, so done out of size must
+    // agree with progress, a torrent being verified included.
+    void statusGivesSizes() {
+        Fake normal;
+        int partly = 0, checking = 0;
+        for (const QJsonValue &value : statusJson(*normal.session).value("torrents").toArray()) {
+            const QJsonObject t = value.toObject();
+            QVERIFY(t.value("sizeBytes").isDouble() && t.value("doneBytes").isDouble());
+            const qint64 size = t.value("sizeBytes").toInteger(), done = t.value("doneBytes").toInteger();
+            QVERIFY(size > 0 && done >= 0 && done <= size);
+            QVERIFY(qAbs(double(done) / size - t.value("progress").toDouble()) < 1e-6);
+            partly += done > 0 && done < size;
+            checking += t.value("state") == "checking";
+            if (t.value("name") == "Arch Linux 2026.12.01 x86_64.iso") {
+                QCOMPARE(size, qint64(1300) * 1024 * 1024);
+                QCOMPARE(done, qint64(size * 0.42));
+            }
+        }
+        QVERIFY(partly > 0);
+        QCOMPARE(checking, 1);
+
+        // Not known yet: zero, not left out.
+        Fake pending("pending");
+        const QJsonObject waiting = statusJson(*pending.session).value("torrents").toArray().first().toObject();
+        QVERIFY(waiting.value("sizeBytes").isDouble() && waiting.value("doneBytes").isDouble());
+        QCOMPARE(waiting.value("sizeBytes").toInteger(), 0);
+        QCOMPARE(waiting.value("doneBytes").toInteger(), 0);
     }
 
     // It looks at Echo's real settings, here an empty folder's.

@@ -1,5 +1,10 @@
 # Changes
 
+## Unreleased
+
+- **Sizes in status:** `echo-torrent status --json` gives each torrent's
+  `sizeBytes` and `doneBytes`.
+
 ## 1.1.0 — 2026-12-31
 
 - **No Eject button:** Unmount or eject a drive from the file manager or the

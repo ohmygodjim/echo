@@ -340,12 +340,19 @@ minute after there is nothing to do.
          "interface": "surfshark0", "pendingApply": false},
  "driveMounted": true, "driveName": "Library", "driveRemovable": true, "down": 0, "up": 0, "active": 0,
  "torrents": [{"hash": "…", "name": "…", "state": "seeding", "progress": 1,
+               "sizeBytes": 1363148800, "doneBytes": 1363148800,
                "down": 0, "up": 0, "eta": -1, "pending": false, "preparedBytes": 0, "prepareTotal": 0,
                "prepareRate": 0, "prepareEta": -1, "prepareAhead": -1, "error": ""}]}
 ```
 
 `engine` is `stopped starting ready preparing error`; `active` counts what the
 Active filter shows.
+
+A torrent's `sizeBytes` and `doneBytes` are whole bytes, and `doneBytes` out of
+`sizeBytes` agrees with `progress`. Both count the files wanted, plus anything
+already downloaded of the others. `sizeBytes` is 0 while the size isn't known
+(a magnet without its file list, or one the engine doesn't have yet). While
+`state` is `checking`, `doneBytes` follows the check, as `progress` does.
 
 `blocked` is true whenever the engine runs and `lockState` isn't `on`. `status`
 never waits on a traffic probe.

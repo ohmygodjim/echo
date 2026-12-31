@@ -103,10 +103,16 @@ QJsonObject statusJson(const Session &session) {
         const qint64 down = t.value("downRate").toLongLong(), up = t.value("upRate").toLongLong();
         if (TorrentFilter::isActive(state, down, up))
             ++active;
+        const double progress = t.value("progress").toDouble();
+        const qint64 size = t.value("sizeBytes").toLongLong();
+        // While verifying, progress is how far the check is, not what is here.
+        const qint64 done = state == "checking" ? qRound64(progress * size) : t.value("doneBytes").toLongLong();
         torrents << QJsonObject{{"hash", t.value("hash").toString()},
                                 {"name", t.value("name").toString()},
                                 {"state", state},
-                                {"progress", t.value("progress").toDouble()},
+                                {"progress", progress},
+                                {"sizeBytes", size},
+                                {"doneBytes", done},
                                 {"down", down},
                                 {"up", up},
                                 {"eta", t.value("eta").toLongLong()},
