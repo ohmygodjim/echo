@@ -275,11 +275,17 @@ private slots:
         QTemporaryDir dir;
         RpcOptions options = throwawayOptions(dir.path());
         options.pollVisibleMs = options.pollHiddenMs = 600000; // only what the test asks for
+        options.silentAfterMs = 600000; // a held poll is not a silent engine
         options.findDaemon = [](const QString &) { return qint64(0); };
         QVERIFY(QDir().mkpath(options.downloadDir));
         const QString hash(40, 'a');
         StandIn daemon;
+        // Every poll begins with session_get: left unanswered, it holds that poll
+        // there, and with it every later one.
+        bool hold = false;
         daemon.answer = [&](const StandIn::Request &r) {
+            if (hold && r.method == "session_get")
+                return QByteArray();
             return StandIn::result(r, {{"torrents", QJsonArray{QJsonObject{{"hash_string", hash}, {"name", "film"}}}}});
         };
         QVERIFY(daemon.listen(options.socketPath));
@@ -295,11 +301,34 @@ private slots:
         session.start();
         QTRY_VERIFY(session.isReady());
         session.details.setHash(hash);
-        QTRY_COMPARE(detailRequests(), 1);
-        QTest::qWait(200);
+        const auto pollNow = [&] { // as a window shown again does
+            backend->setVisible(false);
+            backend->setVisible(true);
+        };
+        // The network or the mounts can ask for a poll at any moment, so requests
+        // are only counted while one is held.
+        const auto holdAPoll = [&] {
+            const int polls = daemon.count("session_get");
+            hold = true;
+            pollNow();
+            return QTest::qWaitFor([&] { return daemon.count("session_get") > polls; });
+        };
+        QVERIFY(holdAPoll());
         const int asked = detailRequests();
         emit backend->movieMoved(hash, true, "/x", {});
-        QTRY_COMPARE(detailRequests(), asked + 1);
+        QTRY_COMPARE(detailRequests(), asked + 1); // no poll could have asked
+
+        // From then on each poll asks once, as before.
+        const int moved = detailRequests();
+        const int polls = daemon.count("session_get");
+        hold = false;
+        daemon.stop(); // drops the held poll
+        QVERIFY(daemon.listen(options.socketPath));
+        pollNow();
+        QTRY_VERIFY(detailRequests() > moved);
+        QVERIFY(holdAPoll());
+        const int finished = daemon.count("session_get") - polls - 1; // all but the held one
+        QCOMPARE(detailRequests() - moved, finished);
     }
 
     // Setup is skipped with valid settings and an approved lock, and only then;
